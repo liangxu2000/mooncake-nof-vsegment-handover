@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-162（只读回读 NOF-161 的 roundtrip_us · 2026-11-30）**。背景：NOF-161 报告目前只给了 target 阶段（rx→data_cpl 88.04/32.55）和 target TOTAL/push，**没有把 `roundtrip_us` 列出来**；原始 `URMA_SLOW_IO` 行里应有该字段。本单只读 node2 上 NOF-161 的 6 份日志（不重跑、不动环境），按 seq/EID 解析 `roundtrip_us` 的 n/p50/p90/mean，并核对 `roundtrip ≈ target_us + outside_us`；若日志缺失即停手。结果用于补进 `NOF161_4M_trace20_2026-11-28.md`。预计 5–10 分钟。正式结果仍 NOF-127（P50 1.034×）。
+- 当前任务：**NOF-162 完成（2026-11-30，只读回读 roundtrip_us）· 待裁定**。结果：NOF-161 六份日志完整；4MB 读 `roundtrip_us` p50 **E0 95.00µs / E1 39.00µs**（mean 94.74/38.71；3 遍全为 95/39）；`roundtrip − target − outside = 0.00`，两臂三遍全闭合；与 400-key 探针 E0 94 一致。target_us 88/32、outside 7/7、target TOTAL 88.0/32.5、push 86.8/31.3；client wait 132/68、read 150/80、P50 254.7/188.3；`read−roundtrip` 55/41。p50≈p90、mean−p50≤0.3 ⇒ 4MB 单 IO roundtrip 几乎无长尾，**client P50 抖动来自 wait，不是 IO 本身**。已补进 `NOF161_4M_trace20_2026-11-28.md`。日志 1.6G 保留；etcd/vseg 恢复仍另议。正式结果仍 NOF-127（P50 1.034×）。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -11938,3 +11938,33 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 ## D. 边界
 
 - 纯只读；不启停任何进程、不写 SSD、不重跑；预计 5–10 分钟。
+
+---
+
+# NOF-162 完成（2026-11-30 · 只读回读 roundtrip_us）
+
+## 结果
+
+- 6 份 NOF-161 日志完整（每份 280.6–281.3MB，共 1.686GB）；只读解析，未动环境。
+- **4MB `roundtrip_us`（opcode=2 读，p50）**：
+
+| 项 | E0 | E1 | Δ(E1−E0) |
+|---|---:|---:|---:|
+| roundtrip p50 | **95.00** | **39.00** | −56.00 |
+| p90 | 95.00 | 40.00 | −55.00 |
+| mean | 94.74 | 38.71 | −56.03 |
+| n（全部 / valid=1） | 176,454 / 170,708 | 176,389 / 170,729 | — |
+| target_us | 88.00 | 32.00 | −56.00 |
+| outside_us | 7.00 | 7.00 | 0 |
+| roundtrip−target−outside | **0.00** | **0.00** | 0 |
+
+- 逐遍：E0 seq1/4/5 全 95.00；E1 seq2/3/6 为 39/38/39（p50 39.00）。
+- 与 400-key 探针 E0 p50=94（min93/max108）一致；探针无 E1。
+- 与 NOF-161 并排：target TOTAL 88.0/32.5、push 86.8/31.3；client wait 132/68、read 150/80、P50 254.7/188.3；`read−roundtrip` 55/41。
+- `p50≈p90`、mean−p50≤0.3µs ⇒ 4MB 单 IO roundtrip 几乎无长尾；**client P50 的抖动来自 wait/排队，不是 IO 本身**。
+- `target_valid=0` 每遍 1880–1921（3.2–3.3%）；roundtrip 在两套口径下 p50/mean 差 ≤0.03，不受影响。
+
+## 已更新
+
+- `NOF161_4M_trace20_2026-11-28.md` 新增“五、roundtrip_us”，后续章节顺延。
+- 日志 1.6G 保留；etcd/vseg 恢复仍另议。
