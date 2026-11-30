@@ -1,5 +1,7 @@
 # NOF-164 capsule transport：urma vs tcp（4M→128K 全量）
 
+> **后续：NOF-165 已在同一 target 会话内按 E0×4/E1×4 重测两臂（96 遍）；tcp/urma 数值以 [NOF165_164retest_4x_2026-11-30.md](NOF165_164retest_4x_2026-11-30.md) 为准，本单 2/2 数据保留作历史。**
+
 - 日期：2026-11-30
 - 性质：**诊断**（plain NoF、60k、null bdev、trace20）
 - 结论：**NOF-163 已确认是 capsule=urma**；本单只跑 **tcp 臂** 24 遍。tcp 显著劣于 urma，且随拆细急剧放大：roundtrip mean 4M +41.7µs → 128K +274.0µs；outside 与 target 的 parse/rsp 同步恶化。
