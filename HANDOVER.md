@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-164（capsule transport urma vs tcp · 全量 4M→128K · 2026-11-30）**。背景：SPDK 代码已浅克隆 `_ref_spdk`（`yyyuanhao426-hash/spdk` @ `urma_enable_v2`，HEAD ed46f39）；`outside_us` 在 `lib/nvme/nvme_urma.c:1388` 定义为 `roundtrip − target − pre_send − release`（残差桶）；`SPDK_URMA_CAPSULE_TRANSPORT` 默认 **tcp**，只接受 `tcp/urma`，target 用 RPC `nvmf_create_transport -t URMA --capsule-transport <tcp|urma>`，两端必须一致（`doc/nvme_urma_transport.md`）。本单按全量 4M→128K × E0/E1 跑两臂中的**缺臂**：先只读确认 NOF-163 的 target/client capsule 是 urma 还是 tcp；若已是 urma，只跑 **tcp 臂**（24 遍）并复用 NOF-163 作 urma 基线；若已是 tcp，只跑 **urma 臂**；若无法确认/两端不一致，才两臂各 24 遍（48 遍总）。targetB 3598643 当前是 `-Z Null` 空 target，允许为切 capsule 重启（不触碰 targetA/vseg）；每臂重建 target/Null0/plain master，写 60k；每尺寸 `E0→E1→E1→E0`，trace20，比较 `roundtrip_mean/target/outside/P50`。不改码/不写 SSD；target 重启失败或无法创建 transport ⇒ 停手回报。单遍日志上限 3GiB、总 40GB；结果另写 `NOF164_capsule_urma_tcp_2026-11-30.md`。预计 50–90 分钟（确认后可只跑一臂）。正式结果仍 NOF-127（P50 1.034×）。
+- 当前任务：**无——NOF-164 已完成（2026-11-30）**。判定 **NOF-163 = capsule urma**（node2 脚本 + target 双证据），按任务书只跑 **tcp 臂** 24 遍；结论：**capsule 必须 urma**——tcp 的 roundtrip mean 4M +41.7µs → 128K +274.0µs（E0），outside 与 target parse/rsp 同步恶化；tcp 下 128K E1 反而慢于 E0，EID 对比失效。报告见 `第四阶段_node234/NOF164_capsule_urma_tcp_2026-11-30.md`。正式结果仍 NOF-127（P50 1.034×，urma 环境不变）。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -12057,7 +12057,7 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 ---
 
-# NOF-164（待执行 · capsule transport urma vs tcp · 全量 4M→128K · 2026-11-30）
+# NOF-164 完成（capsule transport urma vs tcp · 全量 4M→128K · 2026-11-30）
 
 ## 目标
 
@@ -12111,3 +12111,16 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 - 不改码/不重编/不写 SSD；targetB 是空 null target，允许重启；targetA/vseg/etcd 不动；若 targetB 重启后无法恢复 ⇒ 停手回报并保留现场。
 - 预计 50–90 分钟（确认后只跑一臂 24 遍；无法确认则两臂 48 遍）。
+
+## 回执（2026-11-30）
+
+- **NOF-163 capsule 判定 = urma**：`nof163_n2_read.sh:13`、`nof158_n2_write.sh:10` 均 export `SPDK_URMA_CAPSULE_TRANSPORT=urma`；target 预检 `capsule=urma`；两端一致才能握手。urma 臂复用 NOF-163，本单只跑 tcp 臂 24 遍。
+- **合规**：24 遍 failed=0、key 行 60,128、0 慢化；tcp 日志 19G；targetB 已恢复 urma（PID 3660808），plain_nof164t master 已停。
+- **roundtrip mean（tcp/urma，µs；E0/E1）**：4M **135.85/94.16（+41.7）**、**79.45/38.72（+40.7）**；2M 106.22/93.91（+12.3）、95.48/39.02（+56.5）；1M 148.10/99.43（+48.7）、129.16/43.50（+85.7）；512K 246.32/106.62（+139.7）、193.10/53.35（+139.8）；256K 302.19/110.46（+191.7）、283.24/65.88（+217.4）；128K **403.32/129.28（+274.0）**、**442.60/94.91（+347.7）**。
+- **outside（tcp/urma，µs；E0/E1）**：4M 46/7、44/6；2M 48.5/31、63/16.5；1M 80/51、98.5/24.5；512K 215.5/62、175/39；256K 257/73.5、241/47；128K 311.5/99、354/63。
+- **target（tcp/urma，µs）**：4M E0 95.5/88.1（+7.4）；512K E0 56.2/46.4（+9.8）；128K E0 107.6/35.9（+71.7）、E1 102.5/29.1（+73.4）。
+- **target 机制**：tcp parse capsule 3.66µs vs urma 0.16µs（22.9×），send rsp 6.18µs vs 0.13µs（47.5×）；parse+rsp 占 29.8% vs 1.8%，push 67.7% vs 77.3%。
+- **P50（tcp/urma，µs）**：4M E0 270.2/250.3（+19.9）；512K E0 469.2/274.3（+194.9）；128K E0 697.5/342.9（+354.6）、E1 802.1/304.1（+498.0）。tcp 下 128K E1 慢于 E0 ⇒ EID 对比失效。
+- **闭合**：tcp `roundtrip−target−outside` 残差 −22.2…+20.6µs（urma −5.7…+2.4），仍闭合；均值/中位差被尾部放大。
+- **裁定**：本环境/该 SPDK 构建下 **capsule 必须 urma**（工程结论；诊断，不改正式 NOF-127）。19G 日志暂留（node2 余量 317G）。etcd/vseg master 未恢复；targetB 当前为 `-Z Null`，恢复 vseg 需另单重建。
+- **报告**：`第四阶段_node234/NOF164_capsule_urma_tcp_2026-11-30.md`；CSV `run/nof164_*.csv`。
