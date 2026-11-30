@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-160（60k 全梯度 + URMA trace · E0/E1 · 2026-11-28）**。背景：用户要求在 NOF-158 的 60k 全梯度上增加客户端 `SPDK_URMA_STAGE_TRACE_US=20` + `SPDK_URMA_TRACE=1`，整套重测一遍，看 URMA trace 能给出什么关键结果、以及是否改变时延。本单：先 `strings` 核对客户端 bench 与现役 target 是否支持这两个符号；只在 **bench 客户端进程** export，target 不重启、不改 env（若 trace 必须 target 侧生效 ⇒ 停手回报）。**Null160/segment 512GiB、plain_nof160、写 60k**；先做 400-key 探针（4M/128K E0）确认 trace 行数与日志量；再按 NOF-158 原矩阵 **26 遍**（4M→2M→1M→512K→256K→128K，每尺寸 E0→E1→E1→E0，末尾 4M E0/E1 锚点）重跑。保留 `MC_STORE_TRANSFER_DIAG=1`、`MC_NOF_SLOW_TRACE_THRESHOLD_US=1` 与 NOF-158 一致；`SPDK_URMA_TRACE=1`、`SPDK_URMA_STAGE_TRACE_US=20` 只加客户端。**不改码/不重启 target/etcd/不写 SSD**；日志单遍 >2GB 或 trace 爆量即停手。结果另写 `NOF160_60k全梯度_URMA_trace_2026-11-28.md`。**“放大 chunk”顺延 NOF-161（未下发）**。正式结果仍 NOF-127（P50 1.034×）。
+- 当前任务：**NOF-161（重建 plain + 60k 全梯度 trace 20µs · E0/E1 · 2026-11-28）**。背景：NOF-160 B 段 400-key 探针已成功（20µs 命中 98.7–98.8%；target rx→data_cpl 4M 88.16 / 128K 31.29µs；128K 日志 16.9MiB→60k 单遍 2.48GiB），但触发 2GB 停手线，C 段未跑。用户裁定：**环境换了没关系，直接重建，按 20µs 把整套 26 遍重跑**；不与 NOF-158 对比。本单：清理 plain_nof160/Null160，保留 targetB 3598643（-Z Null，不重启），重建 `Null161` 512GiB + `plain_nof161` 50057/9007/8087，写 60k；按 NOF-158 原矩阵 26 遍；客户端 `SPDK_URMA_STAGE_TRACE_US=20` + `SPDK_URMA_TRACE=1`，diag-on/task logs 同 NOF-158；**单遍日志上限 3GiB、总日志上限 30GB**（128K 预计 2.48GiB/遍可过）；结果另写 `NOF161_60k全梯度_trace20_2026-11-28.md`。不改码/不重启 target/etcd/不写 SSD。预计 60–90 分钟。正式结果仍 NOF-127（P50 1.034×）。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -11356,7 +11356,6 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 - **拆细不是 T1 时延优化**：target 单 IO 降，但每 key 端到端不降反升；正式 128KiB/32 IO 正落在端到端最差一端。
 - `read_us−target_us` 仅 N=1 可近似为“网络+框架”；N>1 必须同时看 `N` 与 `res`，负 res=重叠。
-- **建议下一单反过来验证“放大 chunk”**：真实 vsegment 路径，`MC_NOF_SUBMIT_CHUNK_BYTES=2MiB`（每 2MiB child 1 IO）vs 128KiB，E1/E0，先 400-key 探针；vsegment child 是否认该 env 未测（旧 NOF-015 认为固定 128KiB）。target JFC 旋钮需重启，暂不动。
 
 ## 报告
 
@@ -11437,7 +11436,6 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 - 4M·E0 锚点 query 三遍 **102/90/79（极差 23µs）** ⇒ query 遍间漂移普遍；再跑 6 遍只会再采一次漂移，不能证明因果。
 - 与 query 无关的 `read_us` 差 **36.5µs** 已给出数据面结论；raw ΔP50 17.4 含 15.5µs query 差，同 query 归一后约 33µs。
 - E0 两遍都低在本窗口成立，但**可复现性 [未验证]**；报告已按“非单遍离群、但不可复现”表述。
-- **用户 2026-11-28 覆核：要求重跑复核。NOF-157 = 128K query 复现重跑（本单 B 段）；“放大 chunk”顺延为 NOF-158（未下发）。**
 
 ## 偏差 / 环境
 
@@ -11449,7 +11447,6 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 ## 下一步
 
 - **NOF-157（当前）**：128K query 复现重跑（B 段），结果另写 md。
-- **NOF-158（未下发）**：真实 vsegment 路径验证“放大 chunk”——`MC_NOF_SUBMIT_CHUNK_BYTES=2MiB`（每个 2MiB child 1 IO）vs 128KiB，E1/E0，先 400-key 探针；vsegment child 是否认该 env 未测（旧 NOF-015 认为固定 128KiB）。
 
 ---
 
@@ -11545,7 +11542,6 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 - 报告：`第四阶段_node234/NOF157_128K_query_复现_2026-11-28.md`；NOF-155 报告 5.4/5.4.1/6.1/8.3 已更新。
 - **NOF-158（当前）**：60k 全梯度重跑（4M/2M/1M/512K/256K/128K × E0/E1），按 NOF-155 格式整理。
-- **NOF-159（未下发）**：真实 vsegment 验证“放大 chunk”（`MC_NOF_SUBMIT_CHUNK_BYTES=2MiB` vs 128KiB，E1/E0，先 400-key 探针；vsegment child 是否认 env 未测）。
 
 ---
 
@@ -11637,7 +11633,6 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 - 报告：`第四阶段_node234/NOF158_60k全梯度_E0E1_2026-11-28.md`（每尺寸 target 表 + 端到端表）。
 - **NOF-159（当前）**：512K/128K 复测（60k、E0/E1 各 3 个正常遍、4M 前后锚点）。
-- **NOF-160（未下发）**：真实 vsegment 验证“放大 chunk”（`MC_NOF_SUBMIT_CHUNK_BYTES=2MiB` vs 128KiB，E1/E0，先 400-key 探针；vsegment child 是否认 env 未测）。
 - 512K·E1 异常与慢化根因待 NOF-159；target JFC 调参需重启，暂不做。
 
 ---
@@ -11738,7 +11733,6 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 - 报告：`第四阶段_node234/NOF159_512K_128K_复测_2026-11-28.md`；NOF-158 报告已加更正。
 - **NOF-160（当前）**：60k 全梯度 + URMA trace（`SPDK_URMA_STAGE_TRACE_US=20` + `SPDK_URMA_TRACE=1`），整套重测。
-- **NOF-161（未下发）**：真实 vsegment 验证“放大 chunk”（`MC_NOF_SUBMIT_CHUNK_BYTES=2MiB` vs 128KiB，E1/E0，先 400-key 探针；vsegment child 是否认 env 未测）。
 - 慢化根因仍未定位；后续对照硬规则：≥3 个正常遍 + SLOW 检测 + 双套中位。
 
 ---
@@ -11796,3 +11790,72 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 - 不改码/不重编/不重启 target/etcd/不写 SSD；保留 vseg；null bdev/master 测试后清理。
 - 预计 40–70 分钟（26 遍 × 60k + 探针 + trace 日志）；trace/日志超限即停手。
+
+---
+
+# NOF-160 B 段完成 / C 段停手（2026-11-28 · trace 探针）
+
+## 探针结果（400 keys，E0，20µs + TRACE=1）
+
+| 项 | 4M | 128K |
+|---|---:|---:|
+| URMA_SLOW_IO 读请求命中率 | 98.7% | 98.8% |
+| target rx→data_cpl（中位） | **88.16µs** | **31.29µs** |
+| target bdev exec（exec→bdev_cpl） | 0.36 | 3.33 |
+| target TOTAL（NOF-155 对照） | 88.6 | 37.5 |
+| 客户端 P50（无 trace→trace） | 231.7→263.1 | 258.5→338.8 |
+| 60k 单遍日志外推 | 388 MiB | **2.48 GiB** |
+
+- 4M：target 的 88.16µs 几乎就是 TOTAL，主体是 `rx→data_cpl`（data/push）；bdev 读仅 0.36µs。
+- 128K：target 31.29µs，但 `outside_us` 77µs 由客户端 32 个 IO 排队主导；与 NOF-155「IO 重叠、target 串行账不落墙钟」一致。
+- 10 条 `target_valid=0` 是 opcode=127/24 的连接/超时，不是 push 慢化。
+- 20µs 几乎命中全部 IO；128K 2.48GiB/遍，超 NOF-160 原 2GB 停手线，C 段未跑。
+
+## 环境偏差（NOF-161 处理）
+
+- targetB 从 NOF-159 的 2824683 变为 **3598643（-Z Null、Null0 1TiB、4457）**；plain_nof160 master 3599048、Null160 512GiB 存活；etcd/vseg master 未恢复。
+- 用户 2026-11-28 裁定：**环境换了没关系，直接重建；不与 NOF-158 对比；按 20µs 把整套 26 遍重跑**。故 NOF-161 重建 plain 环境并把单遍日志上限放到 3GiB。
+
+---
+
+# NOF-161（待执行 · 重建 plain + 60k 全梯度 trace 20µs · 2026-11-28）
+
+## 目标
+
+- 清理 NOF-160 现场，重建 plain 环境；按 NOF-158 原矩阵 **26 遍**重跑，客户端保持 `SPDK_URMA_STAGE_TRACE_US=20` + `SPDK_URMA_TRACE=1`。
+- **不与 NOF-158 对比**；本单是 trace-on 的独立全量结果，重点看 trace 阶段/慢化，以及 trace-on 的时延。
+- 128K 单遍预计 2.48GiB，允许通过；**单遍日志上限 3GiB、总日志上限 30GB**。
+
+## A. 清理与重建（不重启 target）
+
+1. 停 `plain_nof160` master 3599048；删除 `Null160` bdev + null160 subsystem/listener。
+2. **保留 targetB 3598643（-Z Null、4457、Null0 1TiB）不重启**；若 target 已不可用/需要重启 ⇒ 停手回报。
+3. 运行时创建 `Null161` bdev（512GiB）+ null161 subsystem/listener；启动 `plain_nof161` master 50057/9007/8087（非 HA/非 oplog，cluster `plain_nof161`）；注册 512GiB NoF segment。
+4. 写 60,000 keys × 4MiB（4M chunk）；验收 `write_ops=60000`、`write_bytes=251,658,240,000`、`master_key_count=60000`、`evicted_key_count=0`。
+5. 探针（可复用 NOF-160 结论，但新环境仍需确认）：400 keys、128K E0 一遍，trace 20µs；记录 trace 行数、日志大小；若 60k 外推 >3GiB/遍 ⇒ 停手回报。
+
+## B. 全矩阵（26 遍，与 NOF-158 相同）
+
+- 4M→2M→1M→512K→256K→128K；每尺寸 `E0→E1→E1→E0`；末尾 4M `E0→E1` 锚点；共 26 遍。
+- 每遍 env：
+  - `MC_NOF_SUBMIT_CHUNK_BYTES=<size>`、`SPDK_URMA_MAX_IO_SIZE=8388608`；
+  - `MC_STORE_TRANSFER_DIAG=1`、`MC_NOF_SLOW_TRACE_THRESHOLD_US=1`；
+  - `SPDK_URMA_STAGE_TRACE_US=20`、`SPDK_URMA_TRACE=1`（仅客户端）；
+  - `SPDK_URMA_EID_INDEX=0/1`；target EID0 不动。
+- 参数：T1/batch1、60,000 keys、warmup128、qpairs4、verify=false。
+- 每遍验证：sub_ios=N、blocks=chunk/512、read_ops≈60,128×N、failed=0、Total queries=60000、`get_into_breakdown` ≥60,000 行；target n≈read_ops；不符按 NOF-158 规则标注/补跑。
+- target 统计按 EID 分开；每遍 final dump n/TOTAL/push JFC/W9；SLOW 判定同 NOF-158（t/IO >1.4× 臂内最小），记录但**不剔除**（本单要 trace-on 全量；给逐遍+中位）。
+- **日志上限**：单遍客户端 >3GiB 或 target >10GB 或总日志 >30GB ⇒ 停手回报；开始前确认 node2 余量 ≥60GB。
+
+## C. 交付
+
+1. 每尺寸 target 表 + 端到端表（E0/E1/Δ E1−E0 箭头），trace-on 值；标注 trace 开销。
+2. trace 汇总：每尺寸/EID 的 trace 行数、命中率、target 阶段中位（rx→buffer / buffer→exec / exec→bdev_cpl / rx→data_cpl / data_us / outside_us）。
+3. 逐遍表：target TOTAL/push/W9、client query/read/wait/P50、trace 行数、SLOW 标记。
+4. 判读：trace 阶段是否解释 push/慢化；trace-on P50 与 target 的关系；不强行与 NOF-158 对比。
+5. 原始 CSV `run/nof161_rounds.csv`、日志路径、target trace 片段；不改仓库文档；结果另写 `NOF161_60k全梯度_trace20_2026-11-28.md`。
+
+## D. 边界
+
+- 不改码/不重编/不重启 target/etcd/不写 SSD；保留 targetB 3598643；null161/master 测试后清理（target 不动）。
+- 预计 60–90 分钟（26 遍 + 约 22GB trace 日志 + 解析）。
