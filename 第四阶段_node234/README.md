@@ -70,7 +70,7 @@ node4：master + etcd + target B（11 盘 RAID0，strip 256KiB，nsid1，4457）
 | master | **`plain_nof135p` 2509048/2509051 运行中**：Keys=60000（当前 plain 基线，先保留） |
 | etcd | 2455814；`--max-request-bytes=67108864`；dbSize 1931.57MiB、raftIndex 2,261,561 |
 | node2 | 无 bench/register 残留；客户端 md5 bb4a07a3…（未重编） |
-| 当前任务 | **无（NOF-164 完成，2026-11-30）**：判定 NOF-163=capsule urma，只跑 tcp 臂 24 遍；tcp 显著劣于 urma（roundtrip mean 4M +41.7µs → 128K +274.0µs，outside/target parse+rsp 同步恶化）⇒ **capsule 必须 urma**；targetB 已恢复 urma（3660808）；报告 `NOF164_capsule_urma_tcp_2026-11-30.md` |
+| 当前任务 | **NOF-165（NOF-164 重测 · urma/tcp 两臂 · 每尺寸 E0×4/E1×4）**：同一 target 会话内重跑两臂，共 96 遍；urma 48 + tcp 48；看 roundtrip/outside/target/P50 的 4 次统计与 ABBA 配对差；结果 `NOF165_164retest_4x_2026-11-30.md` |
 | 风险 | node4 非独占：外部用户 `computin` 16:20–16:50 多次登录；本次重建后未被清；若再次清场/资源争用，停手回报 |
 
 ---
