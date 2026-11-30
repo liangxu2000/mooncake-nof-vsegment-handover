@@ -70,7 +70,7 @@ node4：master + etcd + target B（11 盘 RAID0，strip 256KiB，nsid1，4457）
 | master | **`plain_nof135p` 2509048/2509051 运行中**：Keys=60000（当前 plain 基线，先保留） |
 | etcd | 2455814；`--max-request-bytes=67108864`；dbSize 1931.57MiB、raftIndex 2,261,561 |
 | node2 | 无 bench/register 残留；客户端 md5 bb4a07a3…（未重编） |
-| 当前任务 | **NOF-160（60k 全梯度 + URMA trace）**：客户端 `SPDK_URMA_STAGE_TRACE_US=100` + `SPDK_URMA_TRACE=1`，按 NOF-158 矩阵 26 遍重测；先 strings/400-key 探针，target 不重启；结果另写 `NOF160_60k全梯度_URMA_trace_2026-11-28.md`；NOF-161 放大 chunk 未下发 |
+| 当前任务 | **NOF-160（60k 全梯度 + URMA trace）**：客户端 `SPDK_URMA_STAGE_TRACE_US=20` + `SPDK_URMA_TRACE=1`，按 NOF-158 矩阵 26 遍重测；先 strings/400-key 探针，target 不重启；结果另写 `NOF160_60k全梯度_URMA_trace_2026-11-28.md`；NOF-161 放大 chunk 未下发 |
 | 风险 | node4 非独占：外部用户 `computin` 16:20–16:50 多次登录；本次重建后未被清；若再次清场/资源争用，停手回报 |
 
 ---
