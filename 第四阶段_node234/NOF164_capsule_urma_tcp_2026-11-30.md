@@ -1,6 +1,6 @@
 # NOF-164 capsule transport：urma vs tcp（4M→128K 全量）
 
-> **后续：NOF-165 已在同一 target 会话内按 E0×4/E1×4 重测两臂（96 遍）；tcp/urma 数值以 [NOF165_164retest_4x_2026-11-30.md](NOF165_164retest_4x_2026-11-30.md) 为准，本单 2/2 数据保留作历史。**
+> **后续：NOF-165 已在同一 target 会话内按 E0×4/E1×4 重测两臂（96 遍）；tcp/urma 数值以 [NOF165_164retest_4x_2026-11-30.md](NOF165_164retest_4x_2026-11-30.md) 为准，outside 表以 [NOF166_nof165_outside_2026-11-30.md](NOF166_nof165_outside_2026-11-30.md) 的 4/4 版替代；本单 2/2 数据保留作历史。**
 
 - 日期：2026-11-30
 - 性质：**诊断**（plain NoF、60k、null bdev、trace20）

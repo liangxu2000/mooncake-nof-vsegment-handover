@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-166（只读重解析 NOF-165 · 输出 outside 表 · 2026-11-30）**。背景：NOF-165 回执只给了 roundtrip/target，没有 outside 逐档；用户要的是 NOF-164 那张 outside 表（4/4 版）。本单**不重跑、不碰 target/master**，只解析已有 `nof165` 日志/CSV，按尺寸/臂/EID 输出 outside 的 4 次统计（mean、P50、P90、min/max、spread）与 tcp−urma Δ；结果另写 `NOF166_nof165_outside_2026-11-30.md`。预计 10–20 分钟。
+- 当前任务：**无——NOF-166 已完成（2026-11-30）**。只读重解析 NOF-165，outside 4/4 表已出：tcp 全面劣于 urma 且随拆细放大（E0 Δ 4M +33.75 → 128K +229.00；E1 +36.25 → +240.75µs/IO），与 NOF-164 的 2 遍一致；96 遍齐全、无缺 outside 字段；target/master 未动。NOF-164 的 outside 2/2 表由本表替代；NOF-165 报告已并入 outside 章节。报告见 `第四阶段_node234/NOF166_nof165_outside_2026-11-30.md`。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -12202,7 +12202,7 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 ---
 
-# NOF-166（待执行 · 只读重解析 NOF-165 · 输出 outside 表 · 2026-11-30）
+# NOF-166 完成（只读重解析 NOF-165 · outside 表 · 2026-11-30）
 
 ## 目标
 
@@ -12233,3 +12233,25 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 - 结果另写 `NOF166_nof165_outside_2026-11-30.md`：主表 + 4 次统计 + 逐遍 CSV 说明 + 闭合 + 缺口。
 - CSV：`run/nof166_outside_passes.csv`、`run/nof166_outside_stats.csv`。
 - 预计 10–20 分钟；不改仓库文档、不碰 targetA/vseg/etcd。
+
+## 回执（2026-11-30）
+
+- **只读重解析，未重跑**：读 NOF-165 的 96 遍 `nof165_*_stats.csv`；`outside_us` 直接取 `URMA_SLOW_IO` 逐 IO 字段，未用 `roundtrip−target` 反推。96/96、每尺寸/臂/EID 4 遍、key 行 60,128、failed=0、无缺字段。
+- **outside 主表（µs/IO，4 遍 mean）**：
+
+| 尺寸 | N | E0 tcp | E0 urma | ΔE0 | E1 tcp | E1 urma | ΔE1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4M | 1 | 40.75 | 7.00 | +33.75 | 43.00 | 6.75 | +36.25 |
+| 2M | 2 | 42.50 | 30.38 | +12.12 | 64.75 | 17.00 | +47.75 |
+| 1M | 4 | 88.50 | 50.75 | +37.75 | 101.50 | 24.00 | +77.50 |
+| 512K | 8 | 216.00 | 61.00 | +155.00 | 170.25 | 38.25 | +132.00 |
+| 256K | 16 | 245.25 | 73.75 | +171.50 | 234.00 | 55.25 | +178.75 |
+| 128K | 32 | 329.00 | 100.00 | +229.00 | 324.75 | 84.00 | +240.75 |
+
+- **稳定性**：urma 4M·E0 7/7/7/7（spread 0）；128K·E0 107/95/102/96；tcp spread 10–39µs，128K·E0 308/343/333/332。
+- **与 NOF-164**：urma 10/12 档 |Δ|≤1µs、tcp 10/12 档 |Δ|≤12µs；128K 因 164 仅 2 遍且 spread 大，例外 ±17.5/29.3。
+- **闭合**：urma 残差 ≤±6µs；tcp 512K/256K 有稳定 −20µs 级负残差（outside 为逐 IO 中位、roundtrip_mean 为均值，长尾所致）；outside 未反推。
+- **口径**：本表是 outside **mean**；NOF-165 的 roundtrip 是 4 遍 **中位**，两者不可按列直接相减。
+- **环境**：targetB 3686640 / 4457 / capsule=urma 未动；master 停止；未碰 targetA/vseg/etcd。
+- **裁定**：NOF-164 的 outside 2/2 表由本 4/4 表替代；NOF-165 报告并入 outside 章节；capsule 必须 urma 不变；正式 NOF-127 不变。
+- **报告**：`第四阶段_node234/NOF166_nof165_outside_2026-11-30.md`；CSV `run/nof166_outside_passes.csv`、`run/nof166_outside_stats.csv`。

@@ -70,7 +70,7 @@ node4：master + etcd + target B（11 盘 RAID0，strip 256KiB，nsid1，4457）
 | master | **`plain_nof135p` 2509048/2509051 运行中**：Keys=60000（当前 plain 基线，先保留） |
 | etcd | 2455814；`--max-request-bytes=67108864`；dbSize 1931.57MiB、raftIndex 2,261,561 |
 | node2 | 无 bench/register 残留；客户端 md5 bb4a07a3…（未重编） |
-| 当前任务 | **NOF-166（只读重解析 NOF-165 · outside 表）**：从已有 nof165 日志/CSV 提取 outside 逐档 4/4 统计（mean/P50/min/max/spread）与 tcp−urma Δ；不重跑、不碰 target；结果 `NOF166_nof165_outside_2026-11-30.md` |
+| 当前任务 | **无（NOF-166 完成，2026-11-30）**：只读重解析 NOF-165，outside 4/4 表已出；tcp 全面劣于 urma（E0 Δ 4M +33.75 → 128K +229.00，E1 +36.25 → +240.75µs/IO），NOF-164 的 2/2 outside 表由本表替代；target/master 未动；报告 `NOF166_nof165_outside_2026-11-30.md` |
 | 风险 | node4 非独占：外部用户 `computin` 16:20–16:50 多次登录；本次重建后未被清；若再次清场/资源争用，停手回报 |
 
 ---
