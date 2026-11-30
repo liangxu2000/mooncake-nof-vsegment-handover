@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**无——NOF-165 已完成（2026-11-30）**。同一 target 会话内 urma/tcp 两臂各 48 遍（共 96 遍），0 慢化；tcp 劣化稳定复现（4M +36.5/+41.2µs → 128K +293.9/+303.0µs）；urma 下 128K E1 仍快但幅度收窄到 +15.35µs（ABBA +16.29），tcp 下 E1 优势基本消失（+4.56，块间符号相反）；tcp 的 target W9 从 0.7µs 升至 43.1µs。capsule 必须 urma 的工程结论不变；正式结果仍 NOF-127。报告见 `第四阶段_node234/NOF165_164retest_4x_2026-11-30.md`。
+- 当前任务：**NOF-166（只读重解析 NOF-165 · 输出 outside 表 · 2026-11-30）**。背景：NOF-165 回执只给了 roundtrip/target，没有 outside 逐档；用户要的是 NOF-164 那张 outside 表（4/4 版）。本单**不重跑、不碰 target/master**，只解析已有 `nof165` 日志/CSV，按尺寸/臂/EID 输出 outside 的 4 次统计（mean、P50、P90、min/max、spread）与 tcp−urma Δ；结果另写 `NOF166_nof165_outside_2026-11-30.md`。预计 10–20 分钟。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -12199,3 +12199,37 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 - **环境**：targetB 3686640 / 4457 / capsule=urma；master 已停、端口 0；node4 余 1004G、node2 余 243G；nof165 日志 74G。
 - **裁定**：capsule 必须 urma 不变；128K E1 幅度以后以本单 +15.35（ABBA +16.29）为准，不再引用 NOF-163 的 +34.4；正式 NOF-127 不变。etcd/vseg 暂不恢复（无 vseg 需求；targetB 是 Null，恢复需另单重建 11 盘 target）。
 - **报告**：`第四阶段_node234/NOF165_164retest_4x_2026-11-30.md`；CSV `run/nof165_*.csv`。
+
+---
+
+# NOF-166（待执行 · 只读重解析 NOF-165 · 输出 outside 表 · 2026-11-30）
+
+## 目标
+
+- 用户要的是 NOF-164 那张 **outside 表**的 4/4 版：尺寸 × EID × tcp/urma × Δ，单位 µs/IO。
+- 本单**只读解析已有 NOF-165 日志/CSV**，不重跑、不重启 target、不写数据。
+
+## A. 输入
+
+1. `nof165` 客户端日志（96 遍）与 target 计时块备份 `/tmp/nvmf_tgt_armU.log`、`/tmp/nvmf_tgt_armT.log`。
+2. 已有 `nof165_parse.py` 及其产物；`run/nof165_*.csv`。
+3. targetB 保持当前状态（PID 3686640、capsule=urma），master 保持停止。
+
+## B. 解析要求
+
+1. 从已有逐遍解析结果取 `outside_us`，**不要用 roundtrip−target 反推**；若原始行没有 outside，明确报“缺字段”，不得用近似值填表。
+2. 每个尺寸/臂/EID 聚合 4 遍：**mean（主表）**、P50、min/max、spread；单位 µs/IO。
+3. 主表格式（与 NOF-164 outside 表一致）：
+
+| 尺寸 | N | E0 tcp/urma | ΔE0 | E1 tcp/urma | ΔE1 |
+|---|---:|---:|---:|---:|---:|
+
+4. 另给逐遍明细 CSV：`run/nof166_outside_passes.csv`（size, arm, eid, pass, outside_mean, n）。
+5. 闭合核对：每尺寸/臂给 `roundtrip−target−outside` 残差范围；若与 NOF-165 报的残差不同，说明原因。
+6. 只读检查 96 遍齐全、key 行 60,128（U 臂 seq38/39 为已重跑）；缺遍列缺口。
+
+## C. 交付
+
+- 结果另写 `NOF166_nof165_outside_2026-11-30.md`：主表 + 4 次统计 + 逐遍 CSV 说明 + 闭合 + 缺口。
+- CSV：`run/nof166_outside_passes.csv`、`run/nof166_outside_stats.csv`。
+- 预计 10–20 分钟；不改仓库文档、不碰 targetA/vseg/etcd。
