@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-164（capsule transport urma vs tcp · 全量 4M→128K · 2026-11-30）**。背景：SPDK 代码已浅克隆 `_ref_spdk`（`yyyuanhao426-hash/spdk` @ `urma_enable_v2`，HEAD ed46f39）；`outside_us` 在 `lib/nvme/nvme_urma.c:1388` 定义为 `roundtrip − target − pre_send − release`（残差桶）；`SPDK_URMA_CAPSULE_TRANSPORT` 默认 **tcp**，只接受 `tcp/urma`，target 用 RPC `nvmf_create_transport -t URMA --capsule-transport <tcp|urma>`，两端必须一致（`doc/nvme_urma_transport.md`）。本单按全量 4M→128K × E0/E1 跑两臂：**capsule urma vs tcp**；targetB 3598643 当前是 `-Z Null` 空 target，允许为切 capsule 重启（不触碰 targetA/vseg）；每臂重建 target/Null0/plain master，写 60k；每尺寸 `E0→E1→E1→E0`（24 遍/臂，48 遍总），trace20，比较 `roundtrip_mean/target/outside/P50`。不改码/不写 SSD；target 重启失败或无法创建 transport ⇒ 停手回报。单遍日志上限 3GiB、总 40GB；结果另写 `NOF164_capsule_urma_tcp_2026-11-30.md`。预计 80–120 分钟。正式结果仍 NOF-127（P50 1.034×）。
+- 当前任务：**NOF-164（capsule transport urma vs tcp · 全量 4M→128K · 2026-11-30）**。背景：SPDK 代码已浅克隆 `_ref_spdk`（`yyyuanhao426-hash/spdk` @ `urma_enable_v2`，HEAD ed46f39）；`outside_us` 在 `lib/nvme/nvme_urma.c:1388` 定义为 `roundtrip − target − pre_send − release`（残差桶）；`SPDK_URMA_CAPSULE_TRANSPORT` 默认 **tcp**，只接受 `tcp/urma`，target 用 RPC `nvmf_create_transport -t URMA --capsule-transport <tcp|urma>`，两端必须一致（`doc/nvme_urma_transport.md`）。本单按全量 4M→128K × E0/E1 跑两臂中的**缺臂**：先只读确认 NOF-163 的 target/client capsule 是 urma 还是 tcp；若已是 urma，只跑 **tcp 臂**（24 遍）并复用 NOF-163 作 urma 基线；若已是 tcp，只跑 **urma 臂**；若无法确认/两端不一致，才两臂各 24 遍（48 遍总）。targetB 3598643 当前是 `-Z Null` 空 target，允许为切 capsule 重启（不触碰 targetA/vseg）；每臂重建 target/Null0/plain master，写 60k；每尺寸 `E0→E1→E1→E0`，trace20，比较 `roundtrip_mean/target/outside/P50`。不改码/不写 SSD；target 重启失败或无法创建 transport ⇒ 停手回报。单遍日志上限 3GiB、总 40GB；结果另写 `NOF164_capsule_urma_tcp_2026-11-30.md`。预计 50–90 分钟（确认后可只跑一臂）。正式结果仍 NOF-127（P50 1.034×）。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -12071,37 +12071,38 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 3. 确认 node4 有足够 HugePages/cores 重启 targetB；targetA node3 3329243 与 vseg master 不得触碰。
 4. 若 targetB 不能安全重启、或 `--capsule-transport` RPC 不支持 ⇒ **停手回报**，不强行改。
 
-## B. 两臂设置（targetB 重启，逐臂）
+## B. 按预检只跑缺臂（targetB 重启）
 
-**臂 T（tcp）**
+先判定 NOF-163 当前 capsule：
 
-1. 停 targetB 3598643；用同一 binary 重启（`-Z Null`、`--wait-for-rpc`、端口 4457），启动后 RPC：
-   - `nvmf_create_transport -t URMA --capsule-transport tcp`
-   - 创建 subsystem/listener（4457），`Null0` 1TiB；NoF segment 512GiB。
-2. 启动 `plain_nof164t` master 50057/9007/8087；注册 512GiB segment；写 60k。
-3. 客户端 env 加 `SPDK_URMA_CAPSULE_TRANSPORT=tcp`（与 target 一致）。
+- target：只读 `nvmf_get_transports` / target 启动日志 / `/proc/3598643/environ`（如仍在），记录 `capsule_transport`；
+- 客户端：查 NOF-163 的启动脚本/wrapper 是否 export `SPDK_URMA_CAPSULE_TRANSPORT`；任务书 env 未写，代码默认 **tcp**；
+- 两端必须一致（SPDK 握手会拒绝不一致），所以 NOF-163 只可能是 urma 或 tcp 二者之一。
 
-**臂 U（urma）**
+判定结果决定只跑哪一臂：
 
-1. 停 targetB；同 binary 重启，RPC `nvmf_create_transport -t URMA --capsule-transport urma`；其他同 tcp。
-2. 启动 `plain_nof164u` master（若端口冲突，按顺序停上一臂 master 后复用 50057/9007/8087）；注册、写 60k。
-3. 客户端 env `SPDK_URMA_CAPSULE_TRANSPORT=urma`。
+- **NOF-163 = urma** ⇒ 只跑 **tcp 臂**（24 遍），urma 直接复用 NOF-163。
+- **NOF-163 = tcp**（默认值，可能性更大）⇒ 只跑 **urma 臂**（24 遍），tcp 复用 NOF-163。
+- **无法确认/两端不一致** ⇒ 两臂各 24 遍（48 遍总），并在回执说明。
 
-- 每臂写 60k：`write_ops=60000`、`write_bytes=251,658,240,000`、`evicted=0`。
-- 每臂先 400-key 4M E0 探针，确认 roundtrip/target/outside 正常、日志可承受；再跑矩阵。
+**臂设置（按需执行）**
+
+- 臂 T（tcp）：停 targetB 3598643；同 binary 重启（`-Z Null`、`--wait-for-rpc`、4457），RPC `nvmf_create_transport -t URMA --capsule-transport tcp`；创建 subsystem/listener、Null0 1TiB、NoF segment 512GiB；`plain_nof164t` master 50057/9007/8087；注册、写 60k；客户端 `SPDK_URMA_CAPSULE_TRANSPORT=tcp`。
+- 臂 U（urma）：同上，但 RPC `--capsule-transport urma`、`plain_nof164u`、客户端 env `urma`。
+- 每臂写 60k：`write_ops=60000`、`write_bytes=251,658,240,000`、`evicted=0`；先 400-key 4M E0 探针确认 trace/日志。
 
 ## C. 矩阵（每臂 24 遍）
 
-- 4M→2M→1M→512K→256K→128K；每尺寸 `E0→E1→E1→E0`（2 遍/臂）；共 24 遍/臂、48 遍总。
-- env：`MC_NOF_SUBMIT_CHUNK_BYTES=<size>`、`SPDK_URMA_MAX_IO_SIZE=8388608`、`MC_STORE_TRANSFER_DIAG=1`、`MC_NOF_SLOW_TRACE_THRESHOLD_US=1`、`SPDK_URMA_STAGE_TRACE_US=20`、`SPDK_URMA_TRACE=1`、`SPDK_URMA_EID_INDEX=0/1`、`SPDK_URMA_CAPSULE_TRANSPORT=<tcp|urma>`。
+- 4M→2M→1M→512K→256K→128K；每尺寸 `E0→E1→E1→E0`（2 遍/臂）；一臂 24 遍；若无法确认需两臂则 48 遍。
+- env：`MC_NOF_SUBMIT_CHUNK_BYTES=<size>`、`SPDK_URMA_MAX_IO_SIZE=8388608`、`MC_STORE_TRANSFER_DIAG=1`、`MC_NOF_SLOW_TRACE_THRESHOLD_US=1`、`SPDK_URMA_STAGE_TRACE_US=20`、`SPDK_URMA_TRACE=1`、`SPDK_URMA_EID_INDEX=0/1`、`SPDK_URMA_CAPSULE_TRANSPORT=<该臂 mode>`。
 - T1/batch1、60k、warmup128、qpairs4、verify=false。
 - 每遍验证 read_ops≈60,128×N、failed=0、Total queries=60000、key 行≥60,000、target n≈read_ops；target 统计按 EID 分开。
 - 日志上限：单遍 ≤3GiB、单臂 ≤20GB、总 ≤40GB；node2 余量 ≥60GB。
 
 ## D. 交付
 
-1. 两臂逐尺寸/EID：`roundtrip mean`（主指标）、p50、target_us、outside_us、P50、E0/E1/Δ。
-2. 两臂对比表：tcp vs urma 的 roundtrip mean/outside/target 差，按尺寸/EID。
+1. 只跑缺臂的逐尺寸/EID：`roundtrip mean`（主指标）、p50、target_us、outside_us、P50、E0/E1/Δ。
+2. 与 NOF-163（另一 capsule）按尺寸/EID 对比：roundtrip mean/outside/target 差；注明 NOF-163 的 capsule 判定依据。
 3. 闭合核对：`roundtrip−target−outside` 范围。
 4. 判读：capsule 改 tcp/urma 后 outside 是否变化、是否解释拆细的 outside 增长；若不变/无差异，列缺口。
 5. 原始 CSV `run/nof164_rounds.csv`；不改仓库文档；结果另写 `NOF164_capsule_urma_tcp_2026-11-30.md`。
@@ -12109,4 +12110,4 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 ## E. 边界
 
 - 不改码/不重编/不写 SSD；targetB 是空 null target，允许重启；targetA/vseg/etcd 不动；若 targetB 重启后无法恢复 ⇒ 停手回报并保留现场。
-- 预计 80–120 分钟（2 臂 × 24 遍 + 两次建场/写 60k）。
+- 预计 50–90 分钟（确认后只跑一臂 24 遍；无法确认则两臂 48 遍）。
