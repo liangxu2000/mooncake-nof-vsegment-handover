@@ -70,7 +70,7 @@ node4：master + etcd + target B（11 盘 RAID0，strip 256KiB，nsid1，4457）
 | master | **`plain_nof135p` 2509048/2509051 运行中**：Keys=60000（当前 plain 基线，先保留） |
 | etcd | 2455814；`--max-request-bytes=67108864`；dbSize 1931.57MiB、raftIndex 2,261,561 |
 | node2 | 无 bench/register 残留；客户端 md5 bb4a07a3…（未重编） |
-| 当前任务 | **NOF-161（重建 plain + 60k 全梯度 trace 20µs）**：清理 Null160/plain_nof160，保留 targetB 3598643 不重启，重建 Null161/plain_nof161，写 60k；按 NOF-158 矩阵 26 遍，客户端 `SPDK_URMA_STAGE_TRACE_US=20`+`SPDK_URMA_TRACE=1`；单遍日志 ≤3GiB、总 ≤30GB；结果另写 `NOF161_60k全梯度_trace20_2026-11-28.md` |
+| 当前任务 | **NOF-161（重建 plain + 4MB 60k trace 20µs）**：清理 Null160/plain_nof160，保留 targetB 3598643 不重启，重建 Null161/plain_nof161，写 60k；只跑 4M，`E0→E1→E1→E0→E0→E1` 共 6 遍，客户端 `SPDK_URMA_STAGE_TRACE_US=20`+`SPDK_URMA_TRACE=1`；单遍日志 ≤3GiB、总 ≤10GB；结果另写 `NOF161_4M_trace20_2026-11-28.md` |
 | 风险 | node4 非独占：外部用户 `computin` 16:20–16:50 多次登录；本次重建后未被清；若再次清场/资源争用，停手回报 |
 
 ---
