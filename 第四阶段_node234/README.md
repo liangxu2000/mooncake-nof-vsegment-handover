@@ -70,7 +70,7 @@ node4：master + etcd + target B（11 盘 RAID0，strip 256KiB，nsid1，4457）
 | master | **`plain_nof135p` 2509048/2509051 运行中**：Keys=60000（当前 plain 基线，先保留） |
 | etcd | 2455814；`--max-request-bytes=67108864`；dbSize 1931.57MiB、raftIndex 2,261,561 |
 | node2 | 无 bench/register 残留；客户端 md5 bb4a07a3…（未重编） |
-| 当前任务 | **NOF-161 完成（4MB×60k×trace20）**：6 遍 failed=0、0 SLOW；target E0/E1 88.0/32.5µs、push 86.8/31.3；trace rx→data_cpl 88.04/32.55 与 TOTAL 闭合，bdev 0.33 ⇒ target TOTAL=C2H 数据推送；客户端 P50 254.7/188.3；报告 `NOF161_4M_trace20_2026-11-28.md`；待裁定 1.6G 日志/128K/etcd 恢复 |
+| 当前任务 | **NOF-162（只读回读 NOF-161 的 roundtrip_us）**：解析 6 份日志 `URMA_SLOW_IO` 的 roundtrip_us（n/p50/p90/mean），核对 roundtrip≈target+outside；不重跑/不动环境；结果补进 `NOF161_4M_trace20_2026-11-28.md` |
 | 风险 | node4 非独占：外部用户 `computin` 16:20–16:50 多次登录；本次重建后未被清；若再次清场/资源争用，停手回报 |
 
 ---
