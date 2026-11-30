@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-161（重建 plain + 4MB 60k trace 20µs · E0/E1 · 2026-11-28）**。背景：NOF-160 B 段 400-key 探针已成功（20µs 命中 98.7–98.8%；target rx→data_cpl 4M 88.16 / 128K 31.29µs；128K 日志 2.48GiB/遍），但触发 2GB 停手线，C 段未跑。用户裁定：**环境换了没关系，直接重建；先只跑 4MB**；不与 NOF-158 对比。本单：清理 plain_nof160/Null160，保留 targetB 3598643（-Z Null，不重启），重建 `Null161` 512GiB + `plain_nof161` 50057/9007/8087，写 60k；**只跑 4M**：E0/E1 各 3 个正常遍（`E0→E1→E1→E0→E0→E1`，共 6 遍）；客户端 `SPDK_URMA_STAGE_TRACE_US=20` + `SPDK_URMA_TRACE=1`，diag-on/task logs 同 NOF-158；**单遍日志上限 3GiB、总 10GB**（4M 预计 388MiB/遍）；结果另写 `NOF161_4M_trace20_2026-11-28.md`。不改码/不重启 target/etcd/不写 SSD。预计 20–30 分钟。正式结果仍 NOF-127（P50 1.034×）。
+- 当前任务：**NOF-161 完成（2026-11-30，4MB × 60k × trace20 · E0/E1）· 待裁定**。结果：6/6 遍 failed=0、**0 SLOW**；20µs 读 IO 命中 **99.4–99.8%**；target E0/E1 TOTAL **88.0 / 32.5µs**、push JFC **86.8 / 31.3µs**（98.6%/96.3%）、W9 0.3；trace `rx→data_cpl` **88.04 / 32.55µs**，与 target TOTAL 差 ≤0.05µs；`data_us` 86/31、`outside_us` 7/7、**bdev exec 0.33/0.34** ⇒ **4MB 的 target TOTAL/push JFC 就是 C2H 数据推送等待，不在 bdev**。客户端 trace-on P50 **254.7 / 188.3µs**（E1−E0 −66.4）、wait 132/68、read 150/80；trace-on P50 比 NOF-158 trace-off 高 +16.6/+12.0（跨会话，仅量级）；每遍日志 281MB。报告：`第四阶段_node234/NOF161_4M_trace20_2026-11-28.md`。**本单只证明 4MB，不外推 NOF-158 6/26 慢化**。待裁定：①1.6G 日志保留/删除；②是否补 128K（需放宽日志预算）；③etcd/vseg master 是否恢复（targetB 当前 -Z Null，vseg 恢复另议）。正式结果仍 NOF-127（P50 1.034×）。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -11859,3 +11859,44 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 - 不改码/不重编/不重启 target/etcd/不写 SSD；保留 targetB 3598643；null161/master 测试后清理（target 不动）。
 - 预计 20–30 分钟（6 遍 4M + 探针 + trace 日志/解析）。
+
+---
+
+# NOF-161 完成（2026-11-30 · 4MB × 60k × trace20 · **target TOTAL = C2H 数据推送**）
+
+## 结果
+
+- **6/6 遍 failed=0、0 SLOW**；key/task 行各 60,128；trace 行约 5.9–6.0 万/遍，`target_valid=1` 94.9%；20µs 读 IO 命中率 **99.4–99.8%**。
+- **target（3 遍中位，µs/IO）**：
+
+| 项 | E0 | E1 | Δ(E1−E0) |
+|---|---:|---:|---:|
+| TOTAL | 88.0 | 32.5 | −55.5 |
+| push JFC | 86.8（98.6%） | 31.3（96.3%） | −55.5 |
+| W9 exec→cpl | 0.3 | 0.3 | 0 |
+| n/遍 | 60,132 | 60,131 | — |
+| 逐遍 TOTAL | 88.0/88.0/88.0 | 32.5/32.6/32.5 | — |
+
+- **trace 阶段（µs）**：`rx→buffer` 0.32/0.32、`buffer→exec` 0.06/0.06、`exec→bdev_cpl` 0.33/0.34、**`rx→data_cpl` 88.04/32.55**、`data_us` 86/31、`outside_us` 7/7。
+- **客户端（trace-on，µs/key）**：query 92/91、prepare+unattr 3/3、submit 5/3、wait 132/68、read 150/80、total 245/179、P50 **254.7/188.3**（Δ −66.4）、P90 268.8/207.1、P99 284.9/223.9。
+- **闭合**：`rx→data_cpl` 与 target TOTAL 差 ≤0.05µs；bdev 仅 0.33/0.34 ⇒ **4MB 的 target TOTAL 就是 C2H 数据推送等待，不是 bdev**。
+- **trace 开销**：target 侧无可见变化（88.0 vs NOF-158 88.7；32.5 vs 33.3）；客户端 P50 比 NOF-158 trace-off 高 +16.6/+12.0µs（跨会话，仅量级）；每遍日志 281MB（6 遍 1.6G）。
+
+## 偏差
+
+- B 段首次启动 `key_lines` 取错列（`[objectObject]9` 应为 10），第 1 遍后停手；修正后整组重跑，最终 6 遍完整。
+- 报告文件名/任务编号沿用 11-28；实际执行 11-30，文件内已注明。
+- 本单只有 4MB、0 SLOW，不外推 NOF-158 的 6/26 慢化。
+
+## 环境末态
+
+- targetB 3598643 存活（-Z Null、4457、Null0、max_io 8388608），未重启；plain_nof161 master 已停（3602809/3602812）；Null161/null161 已删；plain_nof160/Null160 已清；node3 targetA 3329243 存活；etcd/vseg master 仍未恢复（本单 plain 不需要）。
+- node2 359G(87%)、node4 1007G(62%)；node2 保留 6 份日志共 1.6G。
+- 产物：`run/nof161_4m_rounds.csv`、`nof161_4m_stats.csv`、`nof161_windows.csv`、`nof161_per_pass_full.csv`、`nof161_parse.txt`。
+- 报告：`第四阶段_node234/NOF161_4M_trace20_2026-11-28.md`。
+
+## 待裁定
+
+1. node2 上 1.6G 日志保留/删除（建议暂留）。
+2. 是否补 128K（单遍约 2.48GiB，需放宽日志预算）。
+3. etcd/vseg master 是否恢复（targetB 当前是 -Z Null，vseg 恢复需另议）。
