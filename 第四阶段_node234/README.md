@@ -70,7 +70,7 @@ node4：master + etcd + target B（11 盘 RAID0，strip 256KiB，nsid1，4457）
 | master | **`plain_nof135p` 2509048/2509051 运行中**：Keys=60000（当前 plain 基线，先保留） |
 | etcd | 2455814；`--max-request-bytes=67108864`；dbSize 1931.57MiB、raftIndex 2,261,561 |
 | node2 | 无 bench/register 残留；客户端 md5 bb4a07a3…（未重编） |
-| 当前任务 | **NOF-163 完成**：25/26 遍；roundtrip mean E0 94.16→129.28 / E1 38.72→94.91µs；target 降但 outside 7→99 吃掉，端到端无收益；256K·E1 仅 1 遍；报告 `NOF163_60k全梯度_trace20_2026-11-30.md`；24G 日志暂留 |
+| 当前任务 | **NOF-164（capsule urma vs tcp · 全量 4M→128K）**：targetB 空 null 重启切 capsule，tcp/urma 各 24 遍 E0/E1；比较 roundtrip mean/target/outside/P50；结果另写 `NOF164_capsule_urma_tcp_2026-11-30.md` |
 | 风险 | node4 非独占：外部用户 `computin` 16:20–16:50 多次登录；本次重建后未被清；若再次清场/资源争用，停手回报 |
 
 ---
