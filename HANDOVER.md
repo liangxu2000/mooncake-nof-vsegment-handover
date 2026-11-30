@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-163（60k 全梯度 4M→128K + trace20 · E0/E1 · 2026-11-30）**。背景：NOF-161/162 已证明 4MB 下 `roundtrip_us` 与 target+outside 闭合（E0 95.00 / E1 39.00，mean 94.74/38.71），用户要求**直接给 roundtrip mean**，并把 **4M 到 128K 全量**跑出来。本单：清理 NOF-161 现场，保留 targetB 3598643（-Z Null，不重启），重建 `Null163` 512GiB + `plain_nof163` 50057/9007/8087，写 60k；按 NOF-158 原矩阵 **26 遍**（4M→2M→1M→512K→256K→128K，每尺寸 E0→E1→E1→E0，末尾 4M E0/E1 锚点）；客户端 `SPDK_URMA_STAGE_TRACE_US=20` + `SPDK_URMA_TRACE=1`，diag-on/task logs 同 NOF-158；**单遍日志上限 3GiB、总 35GB**（128K 预计 2.48GiB/遍）；结果另写 `NOF163_60k全梯度_trace20_2026-11-30.md`，**每尺寸/EID 必须给 `roundtrip_mean_us`**（同时附 p50）。不改码/不重启 target/etcd/不写 SSD。预计 60–90 分钟。正式结果仍 NOF-127（P50 1.034×）。
+- 当前任务：**NOF-163 完成（2026-11-30，60k 全梯度 4M→128K + trace20）· 待裁定后续**。结果：25 遍合格；**roundtrip mean 随拆细上升**：E0 **94.16→129.28µs（+37%）**、E1 **38.72→94.91µs（+145%）**；target 单 IO 反而 **E0 88.1→35.9（−59%）**，收益被 **outside 7→99µs** 吃掉；E1 优势 **+55.44→+34.38µs** 递减。闭合：`roundtrip_mean−target−outside` 回执核算 **−5.72…+2.41µs（|中位|≈1.4）**；trace `rx→data_cpl` 与 target TOTAL 闭合（4M 88.07/88.1、128K 36.33/35.9），push 76.8–98.6%。端到端无收益：P50 E0 250.3→342.9、E1 175.9→304.1；0 SLOW。**唯一缺口 256K·E1 第 2 遍**（6 次补跑 key 行不足；保留 seq18 1 遍，927k trace 行可用）。报告：`第四阶段_node234/NOF163_60k全梯度_trace20_2026-11-30.md`。裁定：①接受 256K·E1 1 遍，不单独查 diag 丢行；②24G 日志暂留（含 .badN）；③**结论链纳入“roundtrip mean 由 outside 主导、target 降但 E2E 无收益”**（诊断结论，不改正式 NOF-127）。正式结果仍 NOF-127（P50 1.034×）。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -12011,3 +12011,46 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 - 不改码/不重编/不重启 target/etcd/不写 SSD；保留 targetB 3598643；null163/master 测试后清理（target 不动）。
 - 预计 60–90 分钟（26 遍 + 约 22GB trace 日志 + 解析）。
+
+---
+
+# NOF-163 完成（2026-11-30 · 60k 全梯度 4M→128K + trace20）
+
+## 结果
+
+- 25/26 遍合格；0 SLOW；256K·E1 第 2 遍缺失（见偏差）。
+- **roundtrip mean（µs）**：
+
+| 尺寸 | N | E0 | E1 | Δ(E0−E1) | target T/IO E0/E1 | outside E0/E1 | 客户端 P50 E0/E1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4M | 1 | 94.16 | 38.72 | +55.44 | 88.1 / 32.7 | 7 / 6 | 250.3 / 175.9 |
+| 2M | 2 | 93.91 | 39.02 | +54.88 | 66.0 / 24.6 | 31 / 16.5 | 243.0 / 189.9 |
+| 1M | 4 | 99.43 | 43.50 | +55.93 | 54.2 / 19.8 | 51 / 24.5 | 251.1 / 204.8 |
+| 512K | 8 | 106.62 | 53.35 | +53.28 | 46.4 / 16.0 | 62 / 39 | 274.3 / 220.6 |
+| 256K | 16 | 110.46 | 65.88* | +44.58 | 39.0 / 17.6 | 73.5 / 47 | 308.4 / 243.6 |
+| 128K | 32 | 129.28 | 94.91 | +34.38 | 35.9 / 29.1 | 99 / 63 | 342.9 / 304.1 |
+
+\* 256K·E1 仅 seq18 1 遍合格。
+
+- **结论**：roundtrip mean 随拆细上升（E0 +37%、E1 +145%），target 单 IO 下降（E0 −59%），收益被 outside 7→99 吃掉；E1 优势 +55.4→+34.4 递减；端到端 P50 无一档优于 4M。
+- **闭合**：roundtrip_mean−target−outside 回执核算 −5.72…+2.41µs（|中位|≈1.4）；表中一位小数相减为 −5.77…+2.81，差来自取整。
+- **trace**：rx→data_cpl 与 target TOTAL 闭合（4M 88.07/88.1、128K 36.33/35.9）；push 76.8–98.6%。
+- 4M 与 NOF-162 一致（mean E0 94.16 vs 94.74；E1 38.72 vs 38.71）。
+
+## 偏差
+
+- **256K·E1 第 2 遍缺失**：6 次补跑 key 行 37,858–45,928 <60,000；read_ops/Total queries/failed=0 正常，trace 行达正常遍 98%；同尺寸 E0 两遍与 seq18 E1 正常 ⇒ 间歇性、仅 256K·E1 命中；保留 1 遍并标注，不伪造。
+- 128K read_ops 多 7–8（warmup 尾巴）；两次误停手因列号取错，已重跑，未污染 CSV。
+
+## 环境末态
+
+- targetB 3598643 存活（-Z Null、4457），未重启；plain_nof163 master 已停（3609284/3609287）；Null163/null163 已删；端口 50057/9007/8087 占用 0。
+- node2 日志 25 份合格 + 7 份 .badN，合计 24G；余量 335G；node4 余量 1006G；etcd/vseg master 仍未恢复。
+- 产物：`run/nof163_60k_rounds.csv`、`nof163_60k_stats.csv`、`nof163_per_pass_full.csv`（含 `rt_mean_us`）、`nof163_parse.txt`、`nof163_retries.txt`。
+- 报告：`第四阶段_node234/NOF163_60k全梯度_trace20_2026-11-30.md`。
+
+## 裁定
+
+1. **接受 256K·E1 1 遍（seq18）**，暂不单独定位客户端 diag 行丢失。
+2. **24G 日志暂留**（含 .badN）；确认无用再删。
+3. **结论链纳入**“roundtrip mean 随拆细上升、由 outside 主导；target 单 IO 下降但端到端无收益”；诊断结论，不改变正式 NOF-127。
