@@ -1,8 +1,17 @@
 # 参考源码副本（体积大，不入库）
+_ref/
 _ref_*/
+_ref_supercache/
 
-# 临时脚本
+# 日志与临时文件
+*.log
+tmp/
 _tmp_*.py
 
 # 运行产物
 run/
+
+# 工作区私有
+.workbuddy/
+对话记录.md
+汇报_*.md
