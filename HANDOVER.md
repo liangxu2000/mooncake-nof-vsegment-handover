@@ -6725,6 +6725,67 @@ rpc.py -s <socket> nvmf_get_subsystems
 
 ---
 
+
+> **【2026-12-01 17:11 裁决 · NOF-170 终止 · NOF-168 恢复成立 · 三个口径问题待修】**
+>
+> ### 1. NOF-170：**终止，不跑**
+>
+> 两条理由，任一条都够：
+>
+> 1. **前提已被 NOF-171 否证**：E0/E1 是同一单口设备（`port_cnt=1`）下的两个地址，`bonding_balance/multipath` 均 false ⇒ 不存在「多口带宽差异」，B 臂预期打平。
+> 2. **路径 1 硬阻塞**：本 SPDK 构建的 RPC 方法表里**没有 `nvmf_delete_transport`**（两端 `rpc_get_methods` 一致），而 SPDK 不允许同 trtype 并存两个 transport ⇒ **无法热改 EID**，只能重启。
+>
+> **⇒ 为验证一个预期打平的假设去重启两个 target + 两臂各重写 60k，不值。**
+>
+> **⇒ 基线继续固定为「客户端 E1 + target E0」。** 这条结论记入长期口径，后续不再就 "target 侧 EID" 单独开实验。
+>
+> **⇒ 若将来真要验多口，条件已明确：换 `bonding_dev_0` + 开 `SPDK_URMA_BONDING_MULTIPATH_ENABLE=1` + 两端同改，另立单。**
+>
+> ### 2. NOF-168：恢复成立，但**数据量不对，必须修正**
+>
+> | 项 | 状态 |
+> |---|---|
+> | etcd | ✅ 健康，quota 8 GiB，dbSize 2.178 GB |
+> | master | ✅ `vseg_nof170`（PID 3960119），`keys=78240`，reconcile 失败 0 |
+> | targetA | ✅ PID 3329243（未变），md5 `3129641f…` |
+> | targetB | ✅ **新起** PID 3953070（12-01 16:43），md5 与 A 相同，**复用旧 RAID0 UUID** |
+> | 读链路 | ✅ 200/200 成功、0 失败 |
+>
+> **⚠️ 但 `keys=78240 ≠ 60000`，必须修正后才能用于正式对比。**
+>
+> **根因（重要口径陷阱）**：`--num_keys` 在 **vsegment 下是「每段」计数**。给了 `60000`，2 段 ⇒ 应写 120,000，实际写到第 39,120 轮被 kill ⇒ `39,120 × 2 = 78,240`。
+>
+> **⇒ 要写 60,000 total，`--num_keys` 必须给 `30000`**（README §4.4 早已写明「vsegment `--num_keys=30000`/segment」，本单给错了）。
+>
+> **⇒ 决策：重写。** 新 cluster（`vseg_nof170` 或另起）按 `--num_keys=30000` 写一遍，验 `master_key_count=60000` 后再进正式测试。
+> **⇒ 78,240 这个数不得用于任何对比，也不得与 60,000 混算。**
+>
+> ### 3. 三个必须并入测试口径的修正
+>
+> | # | 问题 | 修正 |
+> |---|---|---|
+> | **1** | **`--num_keys` 在 vsegment 下是每段计数** | 目标 60k total ⇒ **`--num_keys=30000`**；写完必须核 `master_key_count=60000` |
+> | **2** | **`--strict_segment_placement=true` 对 vsegment 副本误判** | 源码证实：`VerifySegments(read_segments)` 未传 `use_vsegment`（`stress_cluster_bench.cpp:1500`）⇒ 恒 false ⇒ vsegment 副本在 `:3139/3143` 被判 `wrong-type`。**测试一律加 `--strict_segment_placement=false`** |
+> | **3** | **vsegment 同簇重启恢复不可用** | checkpoint 22.1 MiB > `kMaxOpLogPayloadSize=10 MiB` ⇒ `SLOT_MIGRATING`。**每次恢复只能新建 cluster**（与 NOF-143 一致），故 cluster 名会累积，属正常 |
+>
+> **⇒ 第 2 条尤其重要**：不加这个参数，verify 会报 200 条 `wrong-type`，看着像数据错误，实际是基准自己的缺陷。**已排除数据/链路问题，不要重复排查。**
+>
+> ### 4. 环境末态（17:00 前后）
+>
+> ```text
+> etcd    PID 3959557   health=ok   dbSize 2.178 GB   quota 8 GiB
+> master  PID 3960119   cluster=vseg_nof170   keys=78240
+> targetA PID 3329243   node3   4457   md5 3129641fda9d520a66f7bdbb81738fd
+> targetB PID 3953070   node4   4457   md5 同上（同一二进制）
+> /cvm/ 键 220（其中 /cvm/vseg_nof170/ 11）
+> /oplog/ 总 2,676,815；/oplog/vseg_nof170/ 155,410
+> ```
+>
+> ### 5. 下一步
+>
+> 1. **重写 60k**（`--num_keys=30000`，两段，验 `master_key_count=60000`）
+> 2. **同步修正测试方案**（`第五阶段_独立ssd方案/测试方案_…_2026-12-01.md`）：补 `--num_keys` 每段口径、补 `--strict_segment_placement=false`、补「恢复只能新建 cluster」
+> 3. 之后才进第五阶段的 RAID vs 独立 SSD 正式对比
 # NOF-170（**vsegment 臂：客户端 E1 + target E1 vs 客户端 E1 + target E0** · 2026-12-01 16:22 派）
 
 ## 0. 为什么派这单
