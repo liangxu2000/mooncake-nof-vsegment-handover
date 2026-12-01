@@ -167,7 +167,11 @@ device->context = urma_create_context(selected, device->eid_index);
 | 22 个 ns 各自的 IO 数 | | |
 | etcd 增量（MiB） | | |
 
-### 3.2 历史参照（**仅参考，不替代本轮实测**）
+### 3.2 历史参照（**已降级：仅量级参考，不得用于算差异**）
+
+> ⚠️ **2026-12-01 更新（NOF-172 实测）：** 同配置、当前环境下 A 臂 P50 = **218.48µs**，比下面的历史 230.31 快约 5% ⇒ **历史值已不成立**。
+> **⇒ RAID 臂必须在本次重测，不得引用 228.61 / 230.31 作为对照。**
+> **⇒ 当前有效基线（NOF-172 A 臂，60k、E1、T1、target E0、4 遍聚合）：Avg 225.80 / P50 218.48 / P90 231.24 / P99 410.69。**
 
 **来源：`第四阶段_node234/E0_E1_关键结果_2026-11-27.md`（NOF-143）**
 
@@ -202,6 +206,13 @@ device->context = urma_create_context(selected, device->eid_index);
 ---
 
 ## 四、测试具体步骤
+
+### 4.0 两条硬约束（2026-12-01 NOF-172 踩出来的）
+
+| # | 约束 | 后果 |
+|---|---|---|
+| **1** | **master 必须在 target 之后启动** | target 重启后对运行中的 master 重跑 `nof_register` 虽返回 succeeded，但 `nof_segment_total_capacity_bytes` 恒为 **0**，客户端报 `NoF replicas requested but no NoF segments were found`。**正确顺序：停 master → 重启/重配 target → 起 master → `nof_register`** |
+| **2** | **判"写完成"只看日志 `Processed N/N`，不看 metrics** | metrics 有滞后，会误判未完成并触发第二轮覆盖写 ⇒ `evicted_key_count > 0`、数据布局被改变。NOF-172 的 A 臂就因此产生 4,716 个 evicted key |
 
 ### 4.1 前置
 
