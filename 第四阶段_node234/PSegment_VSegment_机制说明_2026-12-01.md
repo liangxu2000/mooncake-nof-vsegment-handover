@@ -45,6 +45,61 @@
 
 ---
 
+## 1.1 精确表述：配额与 extent 是**两次**切割
+
+上面 §1 的四层图是粗略的。精确地说，从 PSegment 到 VSegment 中间还有一层「配额」：
+
+```text
+PSegment（512 GiB）
+   │
+   │  ① PartitionQuotaPlanner 按策略切
+   ▼
+PartitionQuota（配额）—— 比如 512 GiB 全给这个 Partition
+   │                     也可能切给多个 Partition 各一段
+   │
+   │  ② VSegment 创建时 Allocate 再切
+   ▼
+PSegmentExtent（256 GiB）—— 这才是 member
+   │
+   │  ③ member_count 个 extent 组合
+   ▼
+VSegmentView（逻辑 512 GiB）
+```
+
+**数据结构上印证这一点**（`vsegment.h:18-27`、`vsegment.h:99-109`）：
+
+```cpp
+struct VSegmentView {
+    std::vector<PSegmentExtent> members;   // ← 成员是「extent」，不是「PSegment」
+};
+
+struct PSegmentExtent {
+    std::string segment_id;   // 指向哪个 PSegment
+    uint64_t base_offset;     // 在那上面的起点
+    uint64_t length;          // 多长（= member_extent_size）
+};
+```
+
+**⇒ VSegment 记的是「哪个 PSegment 的哪一段」，不是「哪个 PSegment」。**
+
+### 为什么这个区别重要
+
+**一个 PSegment 可以被多个 VSegment 共用** —— 每个 VSegment 只拿走它的一段，互不重叠。
+
+**当前环境实例：**
+
+| | PSegment A | PSegment B |
+|---|---|---|
+| 总容量 | 512 GiB | 512 GiB |
+| 被 VSegment 1 拿走 | **256 GiB（`[0, 256)`）** | **256 GiB（`[0, 256)`）** |
+| 剩余（留给 VSegment 2） | 256 GiB | 256 GiB |
+
+**⇒ 如果真是「VSegment 由整个 PSegment 组成」，一个 PSegment 就只能属于一个 VSegment，剩下的 256 GiB 无法利用。**
+
+**所以准确的表述是：多个 `PSegmentExtent` 构成一个 VSegment，每个 extent 是某个 PSegment 上被切出来的一段。**
+
+---
+
 ## 2. `nof_register`：注册的确切语义
 
 ### 2.1 命令行
