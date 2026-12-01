@@ -246,7 +246,59 @@ for (const auto& quota : config->second.quotas) {
 | 到上限后 | `VSEGMENT_STATIC_QUOTA_INSUFFICIENT` |
 | 但盘还有 | **76.3 TiB 未注册**，可重新注册更大的 PSegment |
 
-### 4.4 一个 4 MiB key 的下坠
+### 4.4 新卷落在哪一段：分配器的切法
+
+**结论先说：512 GiB 的 PSegment 切两个 256 GiB 的 extent，第一个占 `[0, 256 GiB)`，第二个占 `[256, 512 GiB)`。**
+
+**分配成功后的扣减代码**（`vsegment.cpp:498-506`）：
+
+```cpp
+view.members.push_back({candidate.segment, range.offset, profile.member_extent_size});
+range.offset += profile.member_extent_size;   // 起点往后推
+range.length -= profile.member_extent_size;   // 剩余减少
+if (range.length == 0) ranges.erase(ranges.begin() + candidate.range_index);
+```
+
+**⇒ 就是从空闲区间的**头部**切一刀，切完把起点推后。**
+
+**两次分配的实际结果：**
+
+| | 第一次（空闲 = `[{offset:0, length:512GiB}]`） | 第二次（空闲 = `[{offset:256GiB, length:256GiB}]`） |
+|---|---|---|
+| PSegment A 切出 | `[0, 256 GiB)` | `[256, 512 GiB)` |
+| 剩余空闲 | `[256, 512 GiB)` | 空（length 归零，条目删除） |
+| PSegment B 切出 | `[0, 256 GiB)` | `[256, 512 GiB)` |
+| 剩余空闲 | `[256, 512 GiB)` | 空 |
+
+**⇒ 两个 PSegment 对称推进，第二个卷正好接在后面。**
+
+```text
+PSegment A（512 GiB）
+[==== VSegment 1 ====][==== VSegment 2 ====]
+ 0                  256                    512 GiB
+
+PSegment B（512 GiB）
+[==== VSegment 1 ====][==== VSegment 2 ====]
+ 0                  256                    512 GiB
+```
+
+**⚠️ 例外：这是 first-fit，不是「永远往后追加」。**
+
+选区间的代码（`vsegment.cpp:433-437`）找的是**第一个长度足够的空闲区间**：
+
+```cpp
+auto range = std::find_if(ranges.begin(), ranges.end(), [&](const auto& r) {
+    return r.length >= profile.member_extent_size;
+});
+```
+
+**⇒ 如果中间的卷退役释放了空间，新卷会优先填那个空洞，不排在最后。**
+
+例：卷 1 退役后空闲变成 `[{offset:0, length:256GiB}]`，下一个新卷拿到 `[0, 256)`，**复用卷 1 的位置**。
+
+**⇒ `Release` 会把区间加回空闲表并与相邻区间合并（`InsertAndMerge`），所以不会越切越碎。**
+
+### 4.5 一个 4 MiB key 的下坠
 
 ```text
 4 MiB key（逻辑）
