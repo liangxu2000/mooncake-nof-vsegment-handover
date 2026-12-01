@@ -6786,6 +6786,101 @@ rpc.py -s <socket> nvmf_get_subsystems
 > 1. **重写 60k**（`--num_keys=30000`，两段，验 `master_key_count=60000`）
 > 2. **同步修正测试方案**（`第五阶段_独立ssd方案/测试方案_…_2026-12-01.md`）：补 `--num_keys` 每段口径、补 `--strict_segment_placement=false`、补「恢复只能新建 cluster」
 > 3. 之后才进第五阶段的 RAID vs 独立 SSD 正式对比
+
+---
+
+# NOF-172（**vsegment 臂实测：客户端 E1 + target E0 vs 客户端 E1 + target E1** · 用户批准重启 · 2026-12-01 17:12 派）
+
+## 0. 为什么还是跑
+
+**NOF-171 已证 E0/E1 是同一单口设备（`port_cnt=1`）的两个地址，「多口带宽」不成立；NOF-170 预检也证本 SPDK 构建没有 `nvmf_delete_transport`，只能重启改 EID。**
+
+**但用户 2026-12-01 17:11 明确：**「我要跑，重启就重启」。
+
+**⇒ 本单执行。用户已知代价：重启两个 target、两臂各写一次 60k。**
+**⇒ 预期结果：两臂打平（±5%）；若真打平，则 E0/E1 那 55µs 的差另有原因，属额外发现。**
+
+**⇒ 附带收益：** 当前 cluster 数据是 78,240（`--num_keys` 口径错），本单两臂各重写一次，正好修正到 60,000。
+
+## 1. 两臂定义（**唯一变量是 target 侧 EID**）
+
+| 臂 | 客户端（node2） | target（node3+node4） | 数据 |
+|---|---|---|---|
+| **A 臂** | `SPDK_URMA_EID_INDEX=1` | `SPDK_URMA_EID_INDEX=0`（现状，**不用重启**） | 重写 60k |
+| **B 臂** | `SPDK_URMA_EID_INDEX=1` | `SPDK_URMA_EID_INDEX=1`（**需重启两 target**） | 重写 60k |
+
+**其余全部相同**：vsegment 一整块（`extent=256 GiB/member`）、`member_count=2`、`stripe=2 MiB`、60k × 4 MiB、T1/batch1、warmup 128、qpairs 4、verify false、`--strict_segment_placement=false`、diag 关、`capsule=urma`。
+
+## 2. 三个必须遵守的口径（NOF-168 已踩过）
+
+| # | 规则 | 后果 |
+|---|---|---|
+| 1 | **`--num_keys=30000`**（vsegment 按每段计，2 段 = 60,000） | 给 60000 会写成 120,000 |
+| 2 | **必须 `--strict_segment_placement=false`** | 否则 vsegment 副本被判 `wrong-type`，报 200 条假错 |
+| 3 | **同簇重启恢复不可用**（checkpoint 22.1 MiB > 10 MiB） | 每臂必须新建 cluster 或删旧重建 |
+
+## 3. A 臂（target E0，不重启 target）
+
+**target 现状**：node3 PID 3329243、node4 PID 3953070，均 `eid_index=0`、`dev=udmac0d1e2`、`nsid=1(URMA_RAID0)`、`listener 192.168.84.{149,151}:4457`。**保持不变。**
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 停 master `vseg_nof170`（PID 3960119） | 先记 `/cvm/vseg_nof170/`、`/oplog/vseg_nof170/` 键数 |
+| 2 | 删本 cluster 前缀：`/cvm/vseg_nof170/`、`/oplog/vseg_nof170/` | **只删这一个前缀**，不得碰 `plain_nof135p` 等其他前缀 |
+| 3 | 起 master：`--cluster_id=vseg_nof172a --rpc_port=50056 --vsegment_member_count=2 --vsegment_stripe_size=2097152 --vsegment_member_extent_size=274877906944 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，oplog 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1`、`SPDK_URMA_DEV_NAME=udmac0d1e2`、`SPDK_URMA_CAPSULE_TRANSPORT=urma` |
+| 4 | 重新 `nof_register` 两 target（各 1 个 PSegment，512 GiB） | RAID0 UUID 未变，但 `segment_id` 会是新 UUID，必须重注册 |
+| 5 | 写数据：**`--num_keys=30000`** | 写完核 `master_key_count == 60000`，**不是 60000 就重写，不要往下走** |
+| 6 | 读 4 遍 | 客户端 `SPDK_URMA_EID_INDEX=1`；每遍前确认读目标仍在 |
+
+## 4. B 臂（target E1，需重启两 target）
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 停 master、停 node3 与 node4 的 `nvmf_tgt` | 记两 target 原 PID / md5 |
+| 2 | **重启两 target 时设 `SPDK_URMA_EID_INDEX=1`**（环境变量），其余启动参数与现在一致（`-R 256`、`capsule=urma`、`dev=udmac0d1e2`） | **两端都要设** |
+| 3 | 核验：`nvmf_get_transports` 里 `eid_index == 1`（两端） | 不为 1 则说明环境变量没生效，停手查 |
+| 4 | **RAID0 UUID 会变** ⇒ 新建 cluster `vseg_nof172b`，重新 `nof_register` 两 target | 注册参数同上 |
+| 5 | 写数据：**`--num_keys=30000`**，核 `master_key_count == 60000` | 与 A 臂同一口径 |
+| 6 | 读 4 遍 | 客户端仍 `SPDK_URMA_EID_INDEX=1` |
+
+**⇒ 两臂不做交替**（每次切换都要重启两 target + 重写 60k，成本过高）。**若时间允许，B 臂跑完后把 target 改回 E0、复测 A 臂 2 遍，用于识别会话漂移——可选，不做也不影响主结论。**
+
+## 5. 资源与风险（**写前必查**）
+
+| # | 检查 | 阈值 |
+|---|---|---|
+| 1 | etcd dbSize 与 quota | 当前 2.178 GB / quota 8 GiB；**单次 60k 约 +630 MiB，两臂约 +1.3 GB ⇒ 余量够，但每臂写前都要查** |
+| 2 | `/oplog/` 键数 | 当前总 2,676,815；**每 cluster 约 155k，两臂再增约 310k，注意 etcd 空间** |
+| 3 | target 重启后 RAID0 UUID | 会变，旧注册全部失效 |
+| 4 | B 臂 `eid_index` 是否真为 1 | `nvmf_get_transports` 核验，不信任环境变量是否生效 |
+
+## 6. 判据
+
+**先核数据量**：两臂都必须 `master_key_count == 60000`，否则本臂无效。
+
+| 结果 | 结论 |
+|---|---|
+| **B 臂 P50 与 A 臂相差 ≤5%** | 打平，印证 NOF-171（E0/E1 不是多口）；**基线结论可以定稿** |
+| **B 臂 P50 低 ≥10%** | 出乎预期，说明 target 侧 EID 确实影响性能 ⇒ 需重新查那 55µs 的真正成因 |
+| **B 臂更慢** | 记录，target 侧应保留 E0 |
+
+**同时给出：** 两臂各自的 Avg / P50 / P90 / P99（**每臂 4 遍聚合**）+ spread；以及与历史 228.61（E1/E0，60k，3 遍）的量级对照。
+
+**⇒ spread > 5% 时，±10% 以内的差异不作为结论。**
+
+## 7. 回执必答（第一行）
+
+两臂的 `master_key_count` 是否都为 60000；两臂各自的 Avg / P50 / P90 / P99（4 遍聚合）+ spread；B 臂 `nvmf_get_transports` 里两端 `eid_index` 是否都为 1；两 target 重启前后的 PID / md5 / RAID0 UUID；etcd dbSize 前后值；有无失败。
+
+## 8. 边界
+
+- **唯一变量是 target 侧 EID**，其余不得改。
+- 删 etcd 前缀**只许删本单的 cluster**（`vseg_nof170` / `vseg_nof172a` / `vseg_nof172b`），**不得碰 `plain_nof135p` 等其他前缀**。
+- 客户端 EID 两臂都保持 **1**。
+- 写前必查 etcd dbSize；**若余量不足 1.5 GB，停手回执**。
+- 不得改源码、不得改 `/etc/spdiag/spdiag.conf`。
+- B 臂重启 target 后若客户端连不上，**先查 capsule / transport / tp_type 是否两端一致**（不一致会握手失败，`doc/nvme_urma_transport.md:149`）。
+- 产物 `run/nof172_*.txt`（≤4 个、每个 ≤1MB）。
 # NOF-170（**vsegment 臂：客户端 E1 + target E1 vs 客户端 E1 + target E0** · 2026-12-01 16:22 派）
 
 ## 0. 为什么派这单
