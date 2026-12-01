@@ -8104,6 +8104,97 @@ sysctl vm.nr_hugepages
 - 只删本单 `vseg_nof177` 前缀，**不得碰 `vseg_nof176`（RAID-2M 基准数据，要留）与 `plain_nof135p`**。
 - 产物 `run/nof177_*.txt`（≤4 个、每个 ≤1MB）。
 
+---
+
+# NOF-178（**验证 KATO 假设 + 正式跑 22 个 PSegment** · 2026-12-01 21:10 派）
+
+## 0. 目标
+
+**把 B 段（独立 SSD 模式，22 个 PSegment）跑出来。**
+
+**NOF-177 已证明：node4 单端 11 ns 在默认配置下能稳定 attach（5/5+ 连续通过），两次失败都发生在 target 重启后的**首个**尝试。**
+**⇒ 判定为 KATO 孤儿 controller 回收（默认 10s）。**
+
+**⇒ 本单先花 3 分钟验证这条，然后直接把 22 个 PSegment 跑通。**
+
+## 1. ⭐ 操作规范（本单起强制执行）
+
+> **任何 target 重启之后，必须等 > KATO（默认 10 s），建议 sleep 15 再发起 attach。**
+
+**⇒ 这是 NOF-174 B 段失败与 NOF-177 两次失败的最可能共同原因。不遵守就会随机挂。**
+
+## 2. A 段：验证 KATO（**3 分钟，不写数据**）
+
+| 步 | 操作 | 预期 |
+|---|---|---|
+| 1 | 停 master；重启 node4 target（保持 11 ns、quiet env） | — |
+| 2 | **立即**（<5 s）用 `--num_keys=2` 探针 attach node4 的 11 ns | **预期失败**（`qid=1` capsule `err=-5`） |
+| 3 | **`sleep 15`** 后再探一次 | **预期成功**（`failed=0`） |
+
+**判据：**
+
+| 结果 | 结论 |
+|---|---|
+| **立即挂 + 等 15s 通** | **KATO 假设成立** ⇒ 后续一律按 §1 规范执行 |
+| 立即也通 | 瞬态窗口更短或已消失 ⇒ **不影响后续，直接进 B 段** |
+| 等 15s 仍挂 | **假设不成立，停手回报**，不要强行往下跑 |
+
+## 3. B 段：正式跑 22 个 PSegment
+
+### 3.1 环境准备
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 停 master；**把 node3 也改成 11 ns**（不加 `-R`），保留 `capsule=urma`、`dev=udmac0d1e2`、`SPDK_URMA_EID_INDEX=0`、以及 node3 原有的三个 `SPDK_URMA_*` 变量 | node4 已就位，不动 |
+| 2 | **`sleep 15`**（§1 规范） | 关键 |
+| 3 | 核验：**两端** `nvmf_get_subsystems` 均见 nsid 1~11 | 少了说明某盘没 attach 上 |
+| 4 | 清理 `vseg_nof177`（110 keys 探针残留）与 `vseg_nof174b` 前缀 | **保留 `vseg_nof174a`**（A 段 605µs 的数据）与 `plain_nof135p` |
+| 5 | **起 master（必须在 target 之后）**：`--cluster_id=vseg_nof178 --rpc_port=50056 --vsegment_member_count=22 --vsegment_stripe_size=131072 --vsegment_member_extent_size=68719476736 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，oplog 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1`。**`extent=64 GiB` ⇒ 逻辑容量 1408 GiB** |
+| 6 | 核 `nof_segment_total_capacity_bytes` ≠ 0 | 为 0 ⇒ master 起早了 |
+| 7 | `nof_register` **22 次**（node3 的 ns1~11 + node4 的 ns1~11，各 512 GiB） | 逐次检查 rc，任一失败即停 |
+| 8 | 核 vsegment 建得起来：不报 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT` | 报这个说明有 ns 没注册成功 |
+
+### 3.2 写数据
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 写 **`--num_keys=30000`**（22 段下仍需确认：**先用 2 keys 探针确认 `--num_keys` 在 22 段时的含义**） | **⚠️ 这里是本单最大的口径风险**：NOF-168 已证明「vsegment 下 `--num_keys` 是按段计」，但那是 `member_count=2` 时验证的。**`member_count=22` 时是否变成「按 member 计」需先探针确认** |
+| 2 | 探针：`--num_keys=2` 写一次，看 `master_key_count` 增量 | 若增量 = 2 ⇒ 是总量；若 = 44 ⇒ 是按 member 计（22×2） |
+| 3 | 据探针结果算出目标 `--num_keys` | 目标 `master_key_count = 60000` |
+| 4 | 正式写，**判完成只看日志 `Processed N/N`** | 不看 metrics |
+| 5 | 核 **`master_key_count == 60000` 且 `evicted_key_count == 0`** | 不符就调整后重写；`evicted>0` 必须标注 |
+
+### 3.3 读 6 轮
+
+**客户端 `SPDK_URMA_EID_INDEX=1`，target 保持 E0。逐轮记 Avg / P50 / P90 / P99 / Max / Min / failed。**
+
+## 4. 判据
+
+**先核数据量**：`master_key_count == 60000` 且 `evicted == 0`，否则本臂无效。
+
+**与 A 段对照（NOF-174 A 段：RAID + stripe 128 KiB，P50 605.27µs）：**
+
+| B 段 P50 相对 A 段 | 结论 |
+|---|---|
+| **≤ −5%** | 独立 SSD 更快，去 RAID 化有价值 |
+| −5% ~ +5% | 持平 |
+| **≥ +5%** | 更慢，第一嫌疑是节点不均（32 child / 22 member ⇒ 21:11，详见方案 §2.5） |
+
+## 5. 回执必答（第一行）
+
+**KATO 验证结果**（立即 attach 是否失败、等 15s 是否成功）；**B 段 `master_key_count` / `evicted`**；**`--num_keys` 在 22 段下的实际含义**（探针结论）；B 段 6 轮 Avg / P50 / P90 / P99（聚合）+ spread；**22 次注册有无失败**；两端 nsid 是否都 1~11；两 target 重启后 PID / md5 / **RAID0 UUID**（应为「无 RAID0」）；etcd dbSize 前后；有无失败。
+
+## 6. 边界
+
+- **必须遵守 §1：target 重启后 sleep 15 再 attach。**
+- **不得设 `MC_NVME_NUM_IO_QUEUES`**（已证非根因，改了引入新变量）。
+- 保留 node4 大页 227,256，**不要改回去**。
+- 只删 `vseg_nof177` 与 `vseg_nof174b` 前缀；**`vseg_nof174a` 与 `plain_nof135p` 不得碰**。
+- 写前查 etcd dbSize（当前 2.68 GB / 8 GiB），余量不足 1.5 GB 停手。
+- 不得改源码、不得改 `/etc/spdiag/spdiag.conf`。
+- 若 B 段失败，**保留现场不清理**，回报后等指示。
+- 产物 `run/nof178_*.txt`（≤5 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
