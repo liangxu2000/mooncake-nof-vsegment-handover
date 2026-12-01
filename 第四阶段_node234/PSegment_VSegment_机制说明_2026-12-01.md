@@ -199,7 +199,54 @@ for (const auto& quota : config->second.quotas) {
 
 **⇒ 每个 PSegment 还剩 256 GiB 未分配，可以再给别的 VSegment。**
 
-### 4.3 一个 4 MiB key 的下坠
+**⚠️ 关于 `extent` 的一个常见误解：`extent` 是「每个 member 在 PSegment 上占多长」，不是节点内存（DRAM）。** 它是从 NoF segment 的物理空间里切出来的一段，落在盘上，不在内存里。
+
+### 4.3 卷满了会怎样（三层）
+
+写入时如果需要更多逻辑空间，会依次撞到三道门：
+
+```text
+写请求
+  │
+  ├─ ① 当前 VSegment 还有空间？
+  │     ReservePut → logical_allocator->Reserve(length)
+  │     够 ⇒ 分配成功，正常写
+  │     不够 ↓
+  │
+  ├─ ② Partition 配额还够建新卷？
+  │     调 RequestCreate(profile)
+  │     ├─ 第一次调用返回 VSEGMENT_CREATING + retry_after_ms=25
+  │     │   ⇒ 建卷是【异步】的，调用方必须等 25ms 后重试
+  │     └─ 重试到建好 ⇒ 在新卷上分配
+  │     配额不够 ↓
+  │
+  └─ ③ 返回 VSEGMENT_STATIC_QUOTA_INSUFFICIENT
+        写入彻底失败，必须扩配额或重新注册更大的 PSegment
+```
+
+| 层 | 触发条件 | 返回 | 恢复方式 |
+|---|---|---|---|
+| **① 卷内满** | 卷逻辑空间用完 | Reserve 失败 | 换卷 / 建新卷 |
+| **② 建卷中** | 正在异步创建 | **`VSEGMENT_CREATING` + `retry_after_ms=25`** | **等 25ms 重试** |
+| **③ 配额满** | 所有 PSegment 的配额都用完 | `VSEGMENT_STATIC_QUOTA_INSUFFICIENT` | 扩配额 / 重新注册 PSegment |
+
+**⇒ 历史那个「每 17 个 key 撞一次 `VSEGMENT_CREATING`」就出在第 ②层：** 当时 extent=64 MiB，每卷只容 16 个 4 MiB key，第 17 个要建新卷；而建卷是异步的，第一批调用必然返回 `VSEGMENT_CREATING`。**bench 的 writer 不处理这个可重试状态，于是那个 key 就丢了，必须补写。**
+
+**⇒ 现在 extent=256 GiB，单卷容 65,536 个 key，60k 一次装下，所以这个坑不再出现。**
+
+**本环境当前的余量：**
+
+| 项 | 数值 |
+|---|---|
+| VSegment 逻辑容量 | 512 GiB |
+| 已用（60k keys） | 234.1 GiB（45.7%） |
+| 卷内还能装 | 约 277.9 GiB ≈ 71,000 个 key |
+| 卷满后还能再建一卷 | 是（每个 PSegment 还剩 256 GiB） |
+| 两卷合计上限 | 1,024 GiB 逻辑 ≈ 262,000 个 key |
+| 到上限后 | `VSEGMENT_STATIC_QUOTA_INSUFFICIENT` |
+| 但盘还有 | **76.3 TiB 未注册**，可重新注册更大的 PSegment |
+
+### 4.4 一个 4 MiB key 的下坠
 
 ```text
 4 MiB key（逻辑）
