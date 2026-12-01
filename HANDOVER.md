@@ -6845,6 +6845,132 @@ B2  B 臂：target 改 E1 → 读 2 遍
 
 **⚠️ 需要 master + etcd + target 链路可用。** 若 NOF-168 尚未执行、master 仍不在，本单会卡在写数据阶段 —— **遇到这种情况先做 NOF-168，或回执说明。**
 
+---
+
+# NOF-171（**只读取证：EID 0 与 EID 1 到底差在哪，「多口」从哪来** · 2026-12-01 16:30 派）
+
+## 0. 为什么派这单
+
+用户 2026-12-01 16:16 提出：**「E0 和 E1 的区别在于 E1 用了多个口，URMA 带宽更大」**。
+
+而 SPDK 源码里，`SPDK_URMA_EID_INDEX` 只是**在同一个设备内挑一个 EID 地址**（`nvme_urma_common.c:1814`），代码里没有任何轮转多口的逻辑。
+
+**⇒ 那「多口」到底从哪来？这决定 NOF-170 该不该改 target 侧，也决定现有基线是否成立。**
+
+SPDK 文档 `doc/nvme_urma_transport.md:150-151` 给出线索：
+
+> 同一进程内每块本地 NIC 只创建一个 URMA context……`bonding_balance`（bonding 设备）或 `bonding_multipath` 任一开启时，initiator/target 创建的 JFS 均开启 **`multi_path=1`**
+> `SPDK_URMA_BONDING_MULTIPATH_ENABLE=1` 另将设备 bonding level 切到 IODIE，BALANCE+PORT 则保持 PORT
+
+**⇒ 「多口」的真实开关是 `bonding_balance` / `bonding_multipath` / `multi_path`，而 `eid_index` 只是选地址。**
+
+**⇒ 本单就是去确认：E0 和 E1 在同一设备上，为什么会表现不同。**
+
+## 1. 要回答的六个问题（**这是本单的产出**）
+
+| # | 问题 | 为什么问 |
+|---|---|---|
+| **1** | target / initiator 实际用的是**哪个设备**（`SPDK_URMA_DEV_NAME`） | 裸设备 vs `bonding_dev_0`，决定了它天不天然多口 |
+| **2** | 该设备的**EID 列表**：索引 0、1 分别是什么地址 | 确认两个 EID 是否是同一物理口的两个地址 |
+| **3** | `bonding_balance` / `bonding_multipath` / `active_port` / `tp_type` 的**当前取值**（两端） | 「多口」的三个候选开关 |
+| **4** | 有没有证据表明 **JFS 的 `multi_path=1`** | 真正决定「一个 jetty 走几个口」 |
+| **5** | `SPDK_URMA_BONDING_MULTIPATH_ENABLE` 有没有设 | 它会切 bonding level 到 IODIE |
+| **6** | E0 与 E1 是否指向**不同的物理口数量** | 直接验证用户的说法 |
+
+## 2. 取数路径（**只读，不改任何东西**）
+
+### 2.1 进程实际配置（最可靠，绕开脚本）
+
+```bash
+# target 与 initiator 的完整环境变量
+tr '\0' '\n' < /proc/<target_pid>/environ | grep -iE "SPDK_URMA|BONDING|EID"
+tr '\0' '\n' < /proc/<bench_pid>/environ   | grep -iE "SPDK_URMA|BONDING|EID"
+
+# 完整命令行
+tr '\0' ' ' < /proc/<target_pid>/cmdline; echo
+```
+
+**⇒ 这是最硬的证据**：不看脚本怎么写，直接看进程拿到了什么。
+
+### 2.2 target 侧 transport 参数
+
+```bash
+rpc.py -s <socket> nvmf_get_transports
+```
+
+**⇒ 输出里应含 `eid_index`、`active_port`、`bonding_balance`、`bonding_multipath`、`tp_type`、`capsule_transport`、`num_jetty_per_ep` 等**（`doc/nvme_urma_transport.md:149` 列全了）。
+
+**⇒ 原样贴出完整 JSON，不要摘要。**
+
+### 2.3 设备与 EID 列表
+
+```bash
+# 设备清单
+ls -l /sys/class/uburma/ 2>/dev/null
+ls -l /sys/class/infiniband/ 2>/dev/null
+
+# 每个设备下的文件（找 eid 相关）
+for d in /sys/class/uburma/*/; do echo "== $d"; ls "$d" 2>/dev/null; done
+
+# 可能的 eid 文件（名字不确定，全 cat 一遍）
+for f in /sys/class/uburma/*/eid* /sys/class/uburma/*/ports/*/eid* /sys/class/uburma/*/ports/*/gids/*; do
+    [ -e "$f" ] && echo "$f = $(cat $f 2>/dev/null | head -c 200)"
+done
+
+# 工具探测
+which urma_admin ub_admin ubctl umdk_info 2>/dev/null
+```
+
+**⇒ 若 sysfs 没有 EID 列表**，再查 SPDK 自己的信息接口：
+
+```bash
+# SPDK 是否暴露 EID 查询 RPC
+rpc.py -s <socket> --help 2>/dev/null | grep -i eid
+```
+
+### 2.4 日志取证
+
+```bash
+# target 启动日志里 urma 相关的行
+grep -iE "urma|eid|bonding|jetty|multi_path" <target 启动日志> | head -60
+```
+
+### 2.5 兜底：写最小程序调 `urma_get_eid_list`
+
+**⇒ 仅当 2.1~2.4 全部取不到 EID 列表时执行。**
+
+```c
+// 打印每个设备的全部 EID
+urma_init(); 
+devices = urma_get_device_list(&count);
+for each dev: eids = urma_get_eid_list(dev, &n);
+  for each i: printf("%s eid_index=%u eid=%s type=%u\n", dev->name, eids[i].eid_index, ...);
+```
+
+**⇒ 编译时要链 URMA/UMDK 的库；若环境的头文件或库不全，**不要硬试**，把障碍写清楚即可。**
+**⇒ 编译产物放 `/tmp`，不要污染工作区。**
+
+## 3. 回执必答（第一行）
+
+**六个问题的直接答案**；然后按 §2.1~2.5 给出原始输出。
+
+**特别要求：**
+
+- **EID 列表**（设备名 / 索引 / 地址 / 类型）必须列表给出，索引 0 与 1 各一行
+- **`bonding_balance` / `bonding_multipath` / `active_port` / `tp_type` 两端各是什么值**
+- **`SPDK_URMA_BONDING_MULTIPATH_ENABLE` 有没有设**
+- 若取不到某几项，**明确写「取不到」及原因**，不要用推测填充
+
+**最后给一句判断：E0 与 E1 在"用几个物理口"这件事上是否真的有别？依据是什么？**
+
+## 4. 边界
+
+- **纯只读**：不改配置、不重启 target、不动 namespace、不注册/反注册、不改源码。
+- 不要为了取数而重启任何进程。
+- 若 target 或 bench 没在跑，`/proc/<pid>/environ` 取不到 ⇒ 记「未运行」，从脚本/配置反推并标注为「间接证据」。
+- 临时程序只许放 `/tmp`，不许进工作区与 git。
+- 产物 `run/nof171_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
