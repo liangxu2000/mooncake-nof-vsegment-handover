@@ -8239,6 +8239,103 @@ sysctl vm.nr_hugepages
 - 若 B 段失败，**保留现场不清理**，回报后等指示。
 - 产物 `run/nof178_*.txt`（≤5 个、每个 ≤1MB）。
 
+---
+
+# NOF-179（**继续 B 段：跑出 22 个 PSegment** · 2026-12-01 21:21 派）
+
+## 0. 目标与现状
+
+**目标不变：22 个 PSegment、`member_count=22`、`stripe=128 KiB`，跑出 6 轮读。**
+
+**现状（21:17）：**
+
+| 对象 | 状态 |
+|---|---|
+| **node4** | **已 11 ns（1~11）**，PID 4064451，自 21:15:48 起已稳定运行，**已过自愈窗口，无需重启** |
+| **node3** | **仍 RAID0 / 1 ns**（PID 4165133），**本单要改成 11 ns** |
+| master | `vseg_nof177`（member=11，110 keys 探针残留） |
+| etcd | 2.678 GB / 8 GiB，余量 5.91 GB |
+
+## 1. ⭐ 等待策略（**NOF-178 实测校正后**）
+
+| 项 | 值 |
+|---|---|
+| 重启后首次等待 | **`sleep 70`** |
+| 若仍失败 | **每 30s 重试，最多 3 次**（总上限约 130s） |
+| 依据 | NOF-178 实测：Δ6s 挂 admin 队列、Δ26s 挂着 IO qpair、**Δ65s 才通** |
+
+**⇒ 不要用「反复快速重试」** —— NOF-178 观察到失败点会从 admin 前移到 IO qpair，说明每次失败可能留下新残留，越试越脏。
+
+**⇒ node4 不用重启**（已过窗口），**只需要给 node3 留等待时间**。
+
+## 2. 步骤
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 停 master `vseg_nof177` | — |
+| 2 | 清理 `vseg_nof177` 与 `vseg_nof174b` 前缀 | **保留 `vseg_nof174a`（A 段 605µs 数据）与 `plain_nof135p`** |
+| 3 | **重启 node3 target：不加 `-R`，改 11 ns**，保留 `capsule=urma`、`dev=udmac0d1e2`、`SPDK_URMA_EID_INDEX=0`、以及 node3 原有的三个 `SPDK_URMA_*` 变量 | **node4 不动** |
+| 4 | **`sleep 70`** | 按 §1 |
+| 5 | 探针验证两端可达：各用 2 keys attach 一次 | 失败则按 §1 重试（+30s，最多 3 次） |
+| 6 | 核验：**两端** `nvmf_get_subsystems` 均见 nsid 1~11 | 缺了说明某盘没 attach 上，停手查 |
+| 7 | **起 master（必须在 target 之后）**：`--cluster_id=vseg_nof179 --rpc_port=50056 --vsegment_member_count=22 --vsegment_stripe_size=131072 --vsegment_member_extent_size=68719476736 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，oplog 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1` |
+| 8 | 核 `nof_segment_total_capacity_bytes` ≠ 0 | 为 0 ⇒ master 起早了，重来 |
+| 9 | `nof_register` **22 次**（node3 ns1~11 + node4 ns1~11，各 512 GiB） | 逐次检查 rc，任一失败即停 |
+| 10 | 核 vsegment 建得起来：不报 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT` | 报这个说明有 ns 没注册成功 |
+
+## 3. 关键：`--num_keys` 在 22 段下的含义（**必须先探针**）
+
+**NOF-168 已证「vsegment 下 `--num_keys` 是按段计」，但那只在 `member_count=2` 时验证过。**
+
+**⇒ 22 个 member 时可能变成「按 member 计」，量级差 11 倍。**
+
+**探针方法：**
+
+```bash
+# 先写 2 keys，读 master 的 key_count 增量
+# 增量 = 2   ⇒ 是总量语义，正式写给 30000
+# 增量 = 44  ⇒ 是按 member 计（22×2），正式写给 30000/22 ≈ 1363（或直接算到 60000）
+# 其他值     ⇒ 如实记录比例，按比例反推
+```
+
+**⇒ 探针后必须先算清，再写正式数据。写错就是 66 万 key。**
+
+## 4. 写数据与读 6 轮
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 正式写，**判完成只看日志 `Processed N/N`** | 不看 metrics（NOF-172 吃过亏） |
+| 2 | 核 **`master_key_count == 60000` 且 `evicted_key_count == 0`** | 不符就调整后重写；`evicted>0` 必须标注 |
+| 3 | 读 **6 轮**，客户端 `SPDK_URMA_EID_INDEX=1`、target 保持 E0 | 逐轮记 Avg/P50/P90/P99/Max/Min/failed |
+
+## 5. 判据
+
+**先核数据量**：`master_key_count == 60000` 且 `evicted == 0`，否则本臂无效。
+
+**与 A 段对照（NOF-174 A 段：RAID + stripe 128 KiB，P50 605.27µs，6 轮）：**
+
+| B 段 P50 相对 A 段 | 结论 |
+|---|---|
+| **≤ −5%** | 独立 SSD 更快，去 RAID 化有价值 |
+| −5% ~ +5% | 持平 |
+| **≥ +5%** | 更慢，第一嫌疑是节点不均（32 child / 22 member ⇒ 21:11，见方案 §2.5） |
+
+## 6. 回执必答（第一行）
+
+**node3 改 11 ns 后第几次探针成功、等了多久**；**`--num_keys` 在 22 段下的实际含义（探针结论）**；B 段 `master_key_count` / `evicted`；**6 轮 Avg / P50 / P90 / P99（聚合）+ spread**；22 次注册有无失败；两端 nsid 是否都 1~11；两 target 的 PID / md5 / 是否无 RAID0；etcd dbSize 前后；有无失败。
+
+## 7. 边界
+
+- **node4 不要重启**（已过窗口，重启反而要再等 70s）。
+- **不要用快速重试** —— 按 §1 的 70s + 30s×3。
+- 不设 `MC_NVME_NUM_IO_QUEUES`（已证非根因）。
+- 保留 node4 大页 227,256。
+- 只删 `vseg_nof177` / `vseg_nof174b` 前缀；**`vseg_nof174a` 与 `plain_nof135p` 不得碰**。
+- 写前查 etcd dbSize，余量不足 1.5 GB 停手。
+- 不得改源码、不得改 `/etc/spdiag/spdiag.conf`。
+- **若 22 段仍跑不通，保留现场不清理**，回报后等指示（不要自行降 member_count）。
+- 产物 `run/nof179_*.txt`（≤5 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
