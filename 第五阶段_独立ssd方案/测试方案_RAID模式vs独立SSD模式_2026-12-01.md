@@ -48,7 +48,7 @@
 
 | 项 | 值 |
 |---|---|
-| **EID** | **E1**：仅 bench 客户端设 `SPDK_URMA_EID_INDEX=1`，**target 保持 EID0** |
+| **EID（两端都要写全）** | **客户端 bench（node2）= `SPDK_URMA_EID_INDEX=1`（E1）**；**target（node3/node4）= `SPDK_URMA_EID_INDEX=0`（E0，不设即默认）** |
 | **并发** | **单并发：T1 / batch 1**（threads=1、batch_size=1） |
 | key 大小 | 4 MiB |
 | keys 数 | **60,000 total**。⚠️ **vsegment 下 `--num_keys` 是「每段」计数**，2 段时须给 **`--num_keys=30000`**（README §4.4 已写明）；写完必须核 `master_key_count=60000`，不是 60000 就重写 |
@@ -142,6 +142,16 @@ device->context = urma_create_context(selected, device->eid_index);
 ## 三、测试结果
 
 ### 3.1 本轮结果（**待填**）
+
+**⚠️ 两臂的 EID 配置（必须写全，缺一不可）：**
+
+| 臂 | **客户端 bench（node2）** | **target（node3 + node4）** |
+|---|---|---|
+| **RAID 模式** | `SPDK_URMA_EID_INDEX=1`（E1） | `SPDK_URMA_EID_INDEX=0`（E0，默认不设） |
+| **独立 SSD 模式** | `SPDK_URMA_EID_INDEX=1`（E1） | `SPDK_URMA_EID_INDEX=0`（E0，默认不设） |
+
+**⇒ 两臂都固定「客户端 E1 + target E0」，与 NOF-172 的 A 臂同配置。**
+**⇒ 只写「target E0」或只写「客户端 E1」都不完整，本方案一律两端同时标注。**
 
 **两臂各跑 6 轮，下表只给聚合值。逐轮原始值落盘到 `run/` 备查，不在此列表。**
 
