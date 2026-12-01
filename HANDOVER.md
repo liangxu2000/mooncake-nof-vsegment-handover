@@ -7558,6 +7558,123 @@ A/B 两臂的 `master_key_count` 是否都为 60000；两臂各自 6 轮的 Avg 
 - 若 B 段失败，**A 段数据仍然有效，不要重跑 A 段**。
 - 产物 `run/nof174_*.txt`（≤6 个、每个 ≤1MB）。
 
+---
+
+# NOF-175（**诊断：22 个 controller attach 为何挂在 ns:5** · 2026-12-01 20:10 派）
+
+## 0. 为什么派这单
+
+NOF-174 的 B 段（独立 SSD 模式）**环境全部搭成**（两端各 11 ns、22 次注册 0 失败、容量 11,264 GiB），**但客户端 attach 失败**：
+
+```text
+nvme.c:834 Failed to attach nvme ctrlr: trtype=URMA adrfam=IPv4
+  traddr=192.168.84.151 trsvcid=4457 subnqn=...urma-gpu-test, Operation not permitted
+spdk_wrapper.cpp:638 Failed to attach NoF controller ... ns:5 rc=-19 ctrlr=0
+CQ transport error -6 (No such device or address)
+Attached to=1  Failed to attach=2  whole-pool registered=18（9×2 双行）
+```
+
+**⇒ 在跑通之前，第五阶段的主结论给不出来。本单只做诊断，不动数据、不改设计。**
+
+## 1. 已知的硬事实（**先看清再动手**）
+
+| 项 | A 段（RAID，成功） | B 段（独立，失败） |
+|---|---|---|
+| 每 target 的 namespace 数 | 1 | **11** |
+| 每 target 的 controller 数 | **1** | **11** |
+| 总 controller 数 | 2 | **22** |
+| target 侧每 controller `num_io_qpairs` | 56 | 56 |
+| **估算总 qpair** | **112** | **1,232** |
+
+**⇒ 差的 11 倍就落在 controller 数量上。这是首要怀疑点。**
+
+**⇒ 另一个待核事实**：回执指出 target 侧看到 `hostnqn=...uuid:daec15e4`，而客户端报错行是 `...uuid:a56981bf` —— **两次运行的 host NQN 可能不同，未验证。**
+
+**⇒ `rc=-19 (ENODEV)` 与 NOF-094 期记录的 `Failed to attach NoF controller rc=-19` 是同一错误。** 当时判「与读性能无关，暂不处理」，现在成了阻塞。
+
+## 2. 诊断步骤（**严格按成本从低到高，前一步有结论就停**）
+
+### 步骤 1：单 target 挂 11 ns，客户端只 attach 这一个 target（**最关键**）
+
+**目的：分离「controller 数量」与「target 数量」两个因素。**
+
+```bash
+# 现状：两端各 11 ns 已就位，不用重搭
+# 只让客户端连接 node3（或 node4）的 11 个 ns，不连另一端
+```
+
+**判据：**
+
+| 结果 | 结论 |
+|---|---|
+| **也挂在第 5 个 ns** | **与 target 数无关，是「单端 11 controller」的问题** ⇒ 锁定 controller/qpair 上限 |
+| **11 个全部 attach 成功** | 说明单端 11 个可以，问题出在「22 个总量」⇒ 锁定总量上限 |
+| 挂在别的序号（如第 6、第 7） | 记录具体序号，可能不是数量上限而是资源耗尽点 |
+
+### 步骤 2：查客户端侧的上限配置
+
+```bash
+# SPDK 客户端相关环境变量是否设了值
+tr '\0' '\n' < /proc/<bench_pid>/environ | grep -iE "SPDK_URMA|NOF_|MAX_IO|QPAIR|JETTY|JFC"
+
+# 源码/文档里的默认上限
+grep -rn "num_io_qpairs\|max_io_qpairs\|MAX_CTRLR\|MAX_CONTROLLERS" \
+  <SPDK 源码>/lib/nvme/*.c <SPDK 源码>/lib/nvme/*.h | head -20
+
+# URMA 资源上限的默认值
+grep -rn "SPDK_URMA_.*_COUNT\|SPDK_URMA_NUM_JETTY" <SPDK 源码>/lib/nvme/nvme_urma_common.c | head -15
+```
+
+**⇒ 需要回答：**
+
+- `num_io_qpairs=56` 是谁定的？可否调小？
+- 客户端有没有 controller 总数上限？
+- `SPDK_URMA_JFC_COUNT` / `NUM_JETTY_PER_EP` 的当前值与默认值各是多少？
+- 22 controller × 56 qpair = 1232 个 qpair，**客户端申请 1232 个 jetty**，URMA 侧能支持吗？
+
+### 步骤 3：核对 hostnqn
+
+```bash
+# 客户端实际用的 hostnqn
+cat /etc/nvme/hostnqn 2>/dev/null
+nvme gen-hostnqn 2>/dev/null
+tr '\0' '\n' < /proc/<bench_pid>/environ | grep -i hostnqn
+
+# target 侧看到的 controller hostnqn
+rpc.py -s <socket> nvmf_subsystem_get_controllers <NQN>
+```
+
+**⇒ 若两端不一致，或两次运行 NQN 不同，说明 NQN 生成方式有问题（可能每次随机生成）。**
+
+### 步骤 4：客户端日志的精确定位
+
+```bash
+# 找到 ns:5 失败前后的完整日志段
+grep -n -B20 -A20 "ns:5" <bench 日志> | head -80
+grep -n "Failed to attach NoF controller" <bench 日志>
+```
+
+**⇒ 需要看清：失败发生在 attach 的第几个 controller、之前成功了几个、失败时正在建第几个 jetty。**
+
+### 步骤 5（仅当 1~4 都没结论）：降维验证
+
+**把每 controller 的 qpair 数降到 1（如果能配），再试 22 个 controller。**
+
+**⇒ 若降 qpair 就成功，直接锁定 qpair 总量上限。**
+
+## 3. 回执必答（第一行）
+
+**步骤 1 的结果**（单 target 11 ns 是挂在第几个）；**估算的 qpair 总数是否超过上限**（步骤 2 查到的具体数值）；**hostnqn 两端是否一致**；步骤 4 定位到的失败点（成功几个后失败）；**给出明确结论：卡在 controller 数量、qpair 总数、还是别的。**
+
+## 4. 边界
+
+- **纯诊断**：不改 target 配置、不改 master 参数、不写数据、不重跑 A 段。
+- **保持 11 ns 现场**，这是诊断的基础。
+- 停掉 master `vseg_nof174b`（PID 4018422，0 keys）以释放资源 —— 这是允许的唯一变更。
+- **不要试「分两批各 11 ns」这种改方案的做法**，本单只查原因。
+- 若需要重启 bench 做步骤 1，允许，但**不得改任何 target 侧配置**。
+- 产物 `run/nof175_*.txt`（≤4 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
