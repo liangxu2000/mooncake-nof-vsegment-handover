@@ -1,8 +1,8 @@
-_ref/
-*.log
-tmp/
-.workbuddy/
-对话记录.md
-汇报_*.md
+# 参考源码副本（体积大，不入库）
+_ref_*/
 
-_ref_supercache/
+# 临时脚本
+_tmp_*.py
+
+# 运行产物
+run/
