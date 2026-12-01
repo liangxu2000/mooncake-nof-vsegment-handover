@@ -6723,6 +6723,126 @@ rpc.py -s <socket> nvmf_get_subsystems
 - 若 target 没在跑（进程不在），**只贴脚本文件内容**，rpc 部分记 `[未取]`，不要为了取 rpc 而启动 target。
 - 产物 `run/nof169_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-170（**vsegment 臂：客户端 E1 + target E1 vs 客户端 E1 + target E0** · 2026-12-01 16:22 派）
+
+## 0. 为什么派这单
+
+**用户 2026-12-01 16:16 补充：E0 与 E1 的差别在于「E1 用了多个口，URMA 带宽更大」。**
+
+如果这一点成立，那么此前只把**客户端**设在 E1、**target 仍留在 E0**，可能只用到了这条路径的一半带宽。
+
+**⇒ 若「两端都设 E1」明显更快，则说明现有基线本身没跑满带宽，后续所有对比（含 RAID vs 独立 SSD）都要重新审视前提。**
+
+**这是一条可能推翻基线的单，必须先做。**
+
+## 1. 基线数字（已确认）
+
+**来源：`第四阶段_node234/E0_E1_关键结果_2026-11-27.md`（NOF-143）**
+
+条件：60k × 4 MiB、vsegment 一整块（256 GiB/member）、2 target、**E1（仅客户端）、T1/batch1**、warmup 128、qpairs 4、verify false、diag 关、各 3 遍。
+
+| 指标（µs） | **vsegment** |
+|---|---|
+| **Avg** | **228.61** |
+| P50 | 230.31 |
+| P90 | 241.61 |
+| P99 | 368.20 |
+
+**⇒ 注意：这是 3 遍聚合值，spread 9.11%、P99 spread 42.68%，当时即标「仅诊断，不进正式表」。**
+
+**⇒ 因此本单必须**同会话内测两臂**，不能只拿历史 228.61 当对照** —— 环境已变（target 重建过、UUID 变过、master 重起过）。
+
+## 2. 两臂定义
+
+| 臂 | 客户端（node2） | target（node3/node4） |
+|---|---|---|
+| **A 臂（基线）** | `SPDK_URMA_EID_INDEX=1` | **不设（默认 0）** |
+| **B 臂（新）** | `SPDK_URMA_EID_INDEX=1` | **`SPDK_URMA_EID_INDEX=1`** |
+
+**其余全部相同**：vsegment 一整块（256 GiB/member）、`member_count=2`、`stripe=2 MiB`、60k × 4 MiB、T1/batch1、warmup 128、qpairs 4、verify false、diag 关、`capsule=urma`。
+
+**⇒ 唯一变量就是 target 侧的 EID。**
+
+## 3. 关键技术点：改 target 的 EID 有两条路
+
+### 路径 1（**优先**）：只重建 transport，不重启 target
+
+target 侧的 `eid_index` 是 `nvmf_create_transport` 的参数（`lib/nvmf/urma.c:510` 的 JSON 字段），**可以通过 RPC 覆盖**，不必重启进程。
+
+```bash
+RPC=<rpc.py 路径>; SOCK=<target 的 socket>
+
+# 记录当前状态
+$RPC -s $SOCK nvmf_get_transports
+$RPC -s $SOCK nvmf_get_subsystems
+
+# 拆除：先删 listener，再删 transport
+$RPC -s $SOCK nvmf_subsystem_remove_listener <NQN> -t URMA -a <IP> -s 4457
+$RPC -s $SOCK nvmf_delete_transport <tr_id>
+
+# 以 eid_index=1 重建
+$RPC -s $SOCK nvmf_create_transport -t URMA -u -q <...原有参数...> \
+      --eid-index 1        # ← 参数名以 nvmf_create_transport --help 为准
+$RPC -s $SOCK nvmf_subsystem_add_listener <NQN> -t URMA -f IPv4 -a <IP> -s 4457
+```
+
+**⇒ 若成功，NQN / 端口 / nsid 都没变，master 侧的 segment 记录仍有效，`60k keys 不用重写`。**
+
+**这是本单最想走通的路。** 请先试它。
+
+### 路径 2（**兜底**）：重启 target
+
+**⇒ 代价：RAID0 UUID 会变，`nof_register` 得到新 `segment_id`，旧的 vsegment view 全部失效，`60k keys 必须重写`（约 145 s，etcd +≈630 MiB）。**
+
+**⇒ 两臂都要重写 ⇒ 两次 145 s、两份 etcd 增量。**
+
+**⇒ 若走这条，必须先确认 etcd dbSize 余量够（当前约 1.9 GiB，单次 60k 约 +630 MiB），并在回执里写明实际增量。**
+
+## 4. 执行顺序（**同会话交替，不要跨会话比**）
+
+```text
+A1  A 臂：target E0 → 写/复用 60k → 读 3 遍
+B1  B 臂：target 改 E1 → 读 3 遍（若需重写则先写 60k）
+A2  A 臂：target 改回 E0 → 读 3 遍
+B2  B 臂：target 改 E1 → 读 3 遍
+```
+
+**⇒ 至少两个交替周期，用来识别会话漂移。**
+
+**⇒ 若路径 1 走通，每臂切换只需几条 RPC，成本很低；若只能走路径 2，则把交替压缩为 A1 → B1（各 3 遍）即可，并在回执说明。**
+
+## 5. 判据
+
+| 结果 | 结论 |
+|---|---|
+| **B 臂 P50 比 A 臂低 ≥ 10%** | **现有基线没跑满带宽**，后续所有对比需在新基线上重做 |
+| **B 臂与 A 臂相当（±5% 内）** | E1 的收益已经全部由客户端侧拿到，target 侧无需改；现有基线成立 |
+| **B 臂更慢** | target 侧留 E0 反而是对的，记录并保留现状 |
+
+**⇒ 无论哪个结果，都要给 A/B 两臂各自的 Avg / P50 / P90 / P99（3 遍聚合）+ spread。**
+
+## 6. 回执必答（第一行）
+
+**走的是路径 1（不重启）还是路径 2（重启 target）**；A 臂与 B 臂的 Avg / P50 / P90 / P99（聚合）+ spread；B/A 的差异百分比；**target 侧改 EID 后 `NQN` / 端口 / nsid 是否未变**；若走路径 2，写明 RAID0 新 UUID、是否重写 60k、etcd 增量；有无失败。
+
+**另请回答一个事实问题：`urma_get_eid_list` 在 node3/node4 上的实际输出是什么（索引 0 和 1 分别对应什么）。** 用户提到「E1 用了多个口」，需要确认这两个 EID 是否真的对应不同数量的物理口 / 是否涉及 bonding 设备。
+
+## 7. 边界
+
+- **A 段（测基线）与 B 段（测新臂）之外，不得引入任何其他变量**（不改 stripe、不改 member_count、不改 warmup、不改 qpairs）。
+- **禁止改客户端 EID**（两臂客户端都保持 E1）。
+- 优先路径 1，**不得为了省事直接重启 target**；确需重启时在回执说明原因。
+- 路径 2 重写 60k 前必须查 etcd dbSize 余量。
+- 不得改源码、不得改 `/etc/spdiag/spdiag.conf`。
+- 若路径 1 与路径 2 都失败 ⇒ **停手回执**，说明卡在哪一步（是 `nvmf_delete_transport` 被拒，还是重建后客户端连不上）。
+- 产物 `run/nof170_*.txt`（≤3 个、每个 ≤1MB）。
+
+## 8. 前置
+
+**⚠️ 需要 master + etcd + target 链路可用。** 若 NOF-168 尚未执行、master 仍不在，本单会卡在写数据阶段 —— **遇到这种情况先做 NOF-168，或回执说明。**
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
