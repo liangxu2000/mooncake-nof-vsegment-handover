@@ -71,24 +71,34 @@ VSegment（member_count=11，stripe 需调小）
 | 8 | `base` 硬编码 0 | **不构成障碍** | 每个 namespace 是独立地址空间，各自 base=0 成立 |
 | **9** | **客户端能否读写 nsid ≠ 1** | **⚠️ 待验证** | 见 §2.1 |
 
-### 2.1 唯一的关键未知项
+### 2.1 关键未知项 → ✅ **已由 NOF-167 验证通过（2026-12-01）**
 
-`te_endpoint` 里带了 `ns:<nsid>`，但**客户端拿到这个字符串后，是否真的用它去 attach 对应的 namespace，还是固定用 nsid=1？**
+**问题**：`te_endpoint` 里带了 `ns:<nsid>`，但客户端拿到这个字符串后，是否真的用它去 attach 对应的 namespace，还是固定用 nsid=1？
 
-**已知的正面证据：**
+**结论：客户端不依赖 nsid=1，且能按 ns 区分。方案前置条件解除。**
 
-- SPDK 的 `bdev_nvme` 完整支持多 ns：`nvme_ctrlr_get_ns(ctrlr, ctx->nsid)`（`bdev_nvme.c:1629`）、`desc->nsid[]` 是数组（`:5477`）、`cmd->nsid = spdk_nvme_ns_get_id(ns)`（`:9069`）
-- Mooncake 侧不解析 nsid（只在 `nof_register` 出现），说明 nsid 由 SPDK 侧从 endpoint 处理
+| 段 | 做法 | 结果 |
+|---|---|---|
+| **A** | 临时 target **只挂 nsid=2**（不挂 1），注册后写 100 keys | **全部成功**：100 succeeded / 0 failed，读回 verify rc=0，`bytes_written=419430400`（正好 100×4 MiB） |
+| **B** | 再加 nsid=1，两个 ns 各注册一个 PSegment，写 200 keys | **两个都被读写**：`M167a`(ns=2) r=9601 / w=3200，`M167b`(ns=1) r=9601 / w=3200 |
 
-**验证方法（最小成本，不用改代码）：**
+**验证环境**：node2 临时 target（`--shm-id=2`、独立 socket、端口 4459、`bdev_malloc` 内存盘）+ 独立 master（`--cluster_id=nof167`、50057、oplog 关）。**全程未触碰 node3 target A 与任何现有数据**，HugePages 起前 227256 → 清理后 227256（完全归还）。
 
-1. 在一个 target 上挂 2 个 namespace（nsid 1、2）
-2. 各注册一个 PSegment（`size_bytes` 给不同值，便于区分）
-3. 写一批 key，看是否**两个 PSegment 都被写入**
-4. 若只有 nsid=1 有数据 ⇒ **客户端固定用 nsid=1**，需要改代码
-5. 若两个都有 ⇒ **不用改代码，方案可行**
+**⇒ 因此「一盤一 PSegment、member_count=11」不需要改代码，可以直接进入阶段 1/2。**
 
-**⇒ 这一步必须先做，否则后面全白搭。**
+### 2.2 验证过程中遇到的坑（**后续实验必须照此写**）
+
+| # | 坑 | 正确写法 |
+|---|---|---|
+| 1 | `nvmf_create_subsystem` **没有 `-c`** | 用 `-m`（allowed hosts 模式） |
+| 2 | `bdev_malloc_create` 位置参数是两个 | `bdev_malloc_create <name> <total_size> <block_size>` |
+| 3 | `nvmf_subsystem_get_ns` 不存在 | 用 `nvmf_get_subsystems` |
+| 4 | bench **没有** `--master_server_addr` | 用 `-master_server` |
+| 5 | `--scenario=remote_memory` 走内存段，**触不到 NoF namespace** | 用 `--scenario=segment_write` / `segment_read` + `--nof_replica_num=1 --replica_num=0` |
+| 6 | listener 默认 `adrfam=unknown`，客户端连不上（报 `does not allow host ... to connect at this address`，即使 `allow_any_host=True`） | **建 listener 时加 `-f ipv4`**；必要时显式 `nvmf_subsystem_add_host` |
+| 7 | master 可能只绑单播地址而非 `0.0.0.0` | 注册时用 master 实际绑定的 IP，**不要用 `127.0.0.1`** |
+| 8 | 无 `/dev/udmac*` | URMA 设备名取自 `/sys/class/uburma`（本环境 `udmac0d1e2`） |
+| 9 | URMA transport 默认 `max_io_size=131072` | 客户端设 `SPDK_URMA_MAX_IO_SIZE=131072` + `MC_NOF_SUBMIT_CHUNK_BYTES=131072` |
 
 ---
 
@@ -203,7 +213,7 @@ VSegment（member_count=11，stripe 需调小）
 
 | 阶段 | 做什么 | 成本 | 目的 |
 |---|---|---|---|
-| **0** | **双 ns 验证**（一个 target 挂 nsid 1/2，各注册一个 PSegment，看能否都写入） | 低，纯配置 | **决定方案是否可行** |
+| ~~**0**~~ | ~~双 ns 验证~~ | — | ✅ **已完成（NOF-167，2026-12-01）**：A 段只挂 nsid=2 写入 100 keys 成功、verify 通过；B 段双 ns 各 9601 读 / 3200 写 ⇒ **不需要改代码，前置条件解除** |
 | **1** | 基线 P / V0（单节点 RAID0，member_count=1） | 低 | 建立"去 RAID 前"的单节点基线 |
 | **2** | 方案 A（8 块盘参与，stripe 512 KiB） | 中 | 验证多盘并行收益，避开不均匀 |
 | **3** | 方案 B（11 块盘，stripe 256 KiB） | 中 | 看木桶效应的代价 |
@@ -217,7 +227,7 @@ VSegment（member_count=11，stripe 需调小）
 
 | # | 问题 | 怎么确认 |
 |---|---|---|
-| 1 | 客户端是否支持 nsid ≠ 1 | 阶段 0 双 ns 验证 |
+| ~~1~~ | ~~客户端是否支持 nsid ≠ 1~~ | ✅ **已验证支持（NOF-167），见 §2.1** |
 | 2 | 一个 `nvmf_tgt` 挂 11 个 ns 的配置写法 | SPDK 文档 + `nvmf_subsystem_add_ns` 语法 |
 | 3 | 11 个 PSegment 全在同一节点，`Allocate` 是否限制 | 已查：`failure_domain` 在 `vsegment.cpp` 里未被使用，只按 `segment_id` 去重 ⇒ **不限制** |
 | 4 | oplog 体积是否随 `member_count` 线性增长 | 先做一个 100 keys 的小实验量 oplog 增量 |

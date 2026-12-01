@@ -105,7 +105,8 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-167（验证客户端能否读写 nsid ≠ 1 的 namespace · 完全隔离 · 2026-12-01 11:56 派）**。这是「去 RAID 化：一盤一 PSegment、member_count=11」方案的**唯一前置条件**——若客户端固定用 nsid=1，后面 8 块/11 块实验全部作废。做法：node3 上起**临时 target（独立 shm-id=2、端口 4459、NQN `nqn.2026-12.test:nof167`）+ 内存盘 `bdev_malloc`**，先只挂 nsid=2（A 段最小验证），通过后再加 nsid=1 看两 ns 的 IO 分布（B 段）。**用户 11:55 明确：不得影响现有环境，两个方案以后都要测**——严禁碰 target A（PID 3329243）、master `plain_nof135p`（2509048/2509051）、RAID0、源码。
+- 当前任务：**无 —— NOF-167 已完成（A/B 双段通过）**。「去 RAID 化：一盤一 PSegment、member_count=11」的前置未知项已解除：**客户端不依赖 nsid=1，且能按 ns 区分**（A 段只挂 nsid=2 写 100 keys 全成功；B 段双 ns 各 9601 读 / 3200 写）⇒ **不需要改代码**。**但有一件事必须先处理：node4 上的 master `plain_nof135p` 在 14:17 核对时已不存在（非本单所致），50057/9007 未监听 ⇒ 后续实验的 master+etcd+target B 链路是断的，需确认后重建。** 回执上报的 9 处命令不符已并入方案文档 §2.2。
+- 历史：**NOF-167（验证客户端能否读写 nsid ≠ 1 的 namespace · 完全隔离 · 2026-12-01 11:56 派）**。这是「去 RAID 化：一盤一 PSegment、member_count=11」方案的**唯一前置条件**——若客户端固定用 nsid=1，后面 8 块/11 块实验全部作废。做法：node3 上起**临时 target（独立 shm-id=2、端口 4459、NQN `nqn.2026-12.test:nof167`）+ 内存盘 `bdev_malloc`**，先只挂 nsid=2（A 段最小验证），通过后再加 nsid=1 看两 ns 的 IO 分布（B 段）。**用户 11:55 明确：不得影响现有环境，两个方案以后都要测**——严禁碰 target A（PID 3329243）、master `plain_nof135p`（2509048/2509051）、RAID0、源码。
 - 历史：**无——NOF-166 已完成（2026-11-30）**。只读重解析 NOF-165，outside 4/4 表已出：tcp 全面劣于 urma 且随拆细放大（E0 Δ 4M +33.75 → 128K +229.00；E1 +36.25 → +240.75µs/IO），与 NOF-164 的 2 遍一致；96 遍齐全、无缺 outside 字段；target/master 未动。NOF-164 的 outside 2/2 表由本表替代；NOF-165 报告已并入 outside 章节。报告见 `第四阶段_node234/NOF166_nof165_outside_2026-11-30.md`。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
@@ -6283,6 +6284,55 @@ vsegment 规划参数（命令行）：
 ---
 
 # NOF-167（**验证客户端能否读写 nsid ≠ 1** · **在 node2 上做** · 完全隔离 · 2026-12-01 14:15 修订）
+
+> **【2026-12-01 14:35 裁决 · A/B 双段通过 · 前置条件解除】**
+>
+> **结论：客户端不依赖 nsid=1，且能按 ns 区分。「去 RAID 化：一盤一 PSegment、member_count=11」的前置未知项已解除，不需要改代码。**
+>
+> | 段 | 做法 | 结果 |
+> |---|---|---|
+> | **A** | 临时 target **只挂 nsid=2**，注册后写 100 keys | **100 succeeded / 0 failed**，读回 verify rc=0，`bytes_written=419430400`（正好 100×4 MiB）；`M167a` read_ops=9604 / write_ops=3200 |
+> | **B** | 再加 nsid=1，双 ns 各注册一段，写 200 keys | **两个 bdev 都被读写**：`M167a`(ns=2) r=9601/w=3200，`M167b`(ns=1) r=9601/w=3200 |
+>
+> **环境末态**：HugePages 起前 227256 → 清理后 227256（完全归还）；临时进程与 socket 全清；**node3 target A（PID 3329243）未变**。全程未触碰现有数据。
+>
+> ### 1. ⚠️ 一个必须先处理的既有事实：node4 上的 master 已不存在
+>
+> 回执报告：**`plain_nof135p`（2509048/2509051）在本单执行前就已不在** —— 14:17 只读核对时 node4 即无 `mooncake_master`，50057/9007 均未监听。**非本单所致。**
+>
+> **⇒ 影响**：后续任何实验（8 块 / 11 块、以及重跑 vseg/plain 对照）都需要 master + etcd + target B。**现在这条链是断的。**
+>
+> **⇒ 处置**：待用户确认这是「有人主动停的」还是「异常退出」。若需恢复，另开一单重建 master + etcd 并重新 `nof_register`（注意 NOF-094 教训：必须带 `MC_STORE_PARTITION_SLOT_COUNT=1`）。**在恢复前不得开始 8 块 / 11 块实验。**
+>
+> ### 2. 任务书命令修正（**已并入方案文档 §2.2，后续一律照此写**）
+>
+> 回执如实上报了 9 处与实际版本不符，全部采纳：
+>
+> | # | 错误写法 | 正确写法 |
+> |---|---|---|
+> | 1 | `nvmf_create_subsystem ... -c 4` | 无 `-c`，用 **`-m`** |
+> | 2 | `bdev_malloc_create -b M167a 512` | **`bdev_malloc_create <name> <total_size> <block_size>`** 两个位置参数 |
+> | 3 | `nvmf_subsystem_get_ns` | 不存在，用 **`nvmf_get_subsystems`** |
+> | 4 | `--master_server_addr=...` | bench 无此参数，用 **`-master_server`** |
+> | 5 | `--scenario=remote_memory` | **触不到 NoF namespace**；用 `--scenario=segment_write`/`segment_read` + `--nof_replica_num=1 --replica_num=0` |
+> | 6 | listener 默认 `adrfam=unknown` | 客户端报 `does not allow host ... to connect at this address`（即使 `allow_any_host=True`）⇒ **建 listener 必须加 `-f ipv4`**；必要时显式 `nvmf_subsystem_add_host` |
+> | 7 | 用 `127.0.0.1:50057` 注册 | master 可能只绑单播地址 ⇒ **用实际绑定 IP** |
+> | 8 | 用 `/dev/udmac*` 取设备名 | 无此节点；从 **`/sys/class/uburma`** 取（本环境 `udmac0d1e2`） |
+> | 9 | 未设 IO 上限 | URMA transport 默认 `max_io_size=131072` ⇒ 客户端设 `SPDK_URMA_MAX_IO_SIZE=131072` + `MC_NOF_SUBMIT_CHUNK_BYTES=131072` |
+>
+> **⇒ 这些坑的代价是首轮两次失败（master 连不上、target 拒绝 host），下一单不得再犯。**
+>
+> ### 3. node2 上的 SPDK 资产（记录备查）
+>
+> - `nvmf_tgt`：`/home/l00955908/mooncake-nof-vsegment-2/build/spdk-e12b7cb-src/build/bin/nvmf_tgt`（另有 `/usr/local/bin/nvmf_tgt`、`.../nds/spdk_v2_runtime/nvmf_tgt`）
+> - `rpc.py`：`.../spdk-e12b7cb-src/scripts/rpc.py`
+> - **注意**：node2 上有独立的源码副本 `mooncake-nof-vsegment-2`，与测试机 `mooncake-vesegment` 不是同一目录
+>
+> ### 4. 下一步
+>
+> 方案文档 §6 的阶段 0 已标完成。**阶段 1（基线 P/V0）与阶段 2（8 块盘、stripe 512 KiB）可开始，但前提是先恢复 node4 的 master 与 etcd。**
+>
+> 建议顺手补一份 `第四阶段_node234/NOF167_nsid_verify_2026-12-01.md` 归档，把 A/B 两段的原始输出落盘（现在只在 `run/nof167_*.txt`）。
 
 ## 0. 为什么派这单
 
