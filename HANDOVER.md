@@ -105,7 +105,8 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**无——NOF-166 已完成（2026-11-30）**。只读重解析 NOF-165，outside 4/4 表已出：tcp 全面劣于 urma 且随拆细放大（E0 Δ 4M +33.75 → 128K +229.00；E1 +36.25 → +240.75µs/IO），与 NOF-164 的 2 遍一致；96 遍齐全、无缺 outside 字段；target/master 未动。NOF-164 的 outside 2/2 表由本表替代；NOF-165 报告已并入 outside 章节。报告见 `第四阶段_node234/NOF166_nof165_outside_2026-11-30.md`。
+- 当前任务：**NOF-167（验证客户端能否读写 nsid ≠ 1 的 namespace · 完全隔离 · 2026-12-01 11:56 派）**。这是「去 RAID 化：一盤一 PSegment、member_count=11」方案的**唯一前置条件**——若客户端固定用 nsid=1，后面 8 块/11 块实验全部作废。做法：node3 上起**临时 target（独立 shm-id=2、端口 4459、NQN `nqn.2026-12.test:nof167`）+ 内存盘 `bdev_malloc`**，先只挂 nsid=2（A 段最小验证），通过后再加 nsid=1 看两 ns 的 IO 分布（B 段）。**用户 11:55 明确：不得影响现有环境，两个方案以后都要测**——严禁碰 target A（PID 3329243）、master `plain_nof135p`（2509048/2509051）、RAID0、源码。
+- 历史：**无——NOF-166 已完成（2026-11-30）**。只读重解析 NOF-165，outside 4/4 表已出：tcp 全面劣于 urma 且随拆细放大（E0 Δ 4M +33.75 → 128K +229.00；E1 +36.25 → +240.75µs/IO），与 NOF-164 的 2 遍一致；96 遍齐全、无缺 outside 字段；target/master 未动。NOF-164 的 outside 2/2 表由本表替代；NOF-165 报告已并入 outside 章节。报告见 `第四阶段_node234/NOF166_nof165_outside_2026-11-30.md`。
 - 历史：**NOF-094（量 vsegment 读的 plan/submit/wait 三段 · 零改码 · 用 `--warmup_keys=0` 检验“128 样本配额”假设）**。该假设已被 NOF-094 配对实验否证，路线关闭。**替代 NOF-091（三轮概念已混，废弃）。** 关键：bench 走的是 `TransferReadInternal`（be10be29 `client_service.cpp:5926`），三套 `VSEGMENT_READ_*` 里只有这一套在路径上；plain 臂的点位名不同（`GET_INTO_INTERNAL_NOF_READ`）；顺序必须 B1(plain) → B2(建 cid) → B3(vseg)，因为 vseg 写入会覆写 plain 前 400 key 的位置。
 - 历史：**NOF-091 第三轮（用 `--warmup_keys=0` 检验“128 配额被 warmup 吃满”假设）**。前两轮只证明 B1 路线可行、点位有记录；**“128 是配额”的推断已由 NOF-094 否证**（warmup=0 时读取点位 0 条），不得再引用。NOF-092 已完成（源码 = `LeeJace993/Mooncake` @ **`mooncake-vesegment`** @ `be10be29`，2026-11-17）。
 - 历史：**NOF-091 续（B1 路线可行但被两个阻塞卡住，开发侧 20:55 裁决：允许重启 master 建 `vseg_nof091`、不改全局 spdiag 配置改用连跑 ≥6 遍）**。**另更正：测试机源码 HEAD 为 `be10be29`，与开发侧分析用的本地副本 `d371e22` 不是同一份代码 ⇒ 本地得出的三个源码判断降级为「待核」，本单 C 段须回贴 `client_service.cpp` L2170–2340 原文。**
@@ -6278,6 +6279,130 @@ vsegment 规划参数（命令行）：
 - 400 keys 上限；写入前查 etcd 余量（当前约 150 MB）。
 - 不碰他人进程（royi / yin / node1 上的 cmake 构建）。
 - 冒烟失败（日志无 `nof095_vseg_timing`）⇒ **停手回执**，不要改采样开关或试其他参数。
+
+---
+
+# NOF-167（**验证客户端能否读写 nsid ≠ 1 的 namespace** · 完全隔离 · 2026-12-01 11:56 派）
+
+## 0. 为什么派这单
+
+「去 RAID 化：一盤一 PSegment、member_count=11」方案（见 `第四阶段_node234/去RAID化_一盘一PSegment方案_2026-12-01.md`）的**唯一前置未知项**是：
+
+**Mooncake 客户端拿到带 `ns:<nsid>` 的 `te_endpoint` 后，是否真的用它去 attach 对应的 namespace，还是固定用 nsid=1？**
+
+- 已知：`BuildTeEndpoint` 把 `ns:<nsid>` 拼进 endpoint（`ssd_register_client.cpp:33-39`）
+- 已知：SPDK `bdev_nvme` 完整支持多 ns（`bdev_nvme.c:1629 / 5477 / 9069`）
+- 已知：`nvmf_subsystem_add_ns` 支持 `-n/--nsid` 显式指定（`cli/nvmf.py:356`，范围 1~4294967294）
+- **未知：客户端是否按 endpoint 里的 ns 去连**
+
+**⇒ 这一步不通过，后面的 8 块 / 11 块实验全部作废。成本 10 分钟，必须先做。**
+
+## 1. ⚠️ 隔离要求（用户 2026-12-01 11:55 明确：两个方案以后都要测，不得影响现有环境）
+
+**本单必须在完全独立的命名空间里跑，不得触碰任何一个现有对象。**
+
+| 对象 | 当前值 | 本单要求 |
+|---|---|---|
+| **target A（node3）** | PID 3329243，RAID0 UUID `2c5bf1f2…`，4457，nsid1 | **不得重启、不得加 ns、不得改配置** |
+| **master** | `plain_nof135p` 2509048/2509051，Keys=60000 | **不得停、不得改** |
+| **60k keys 数据** | 在 target B 上 | **不得覆盖** |
+| RAID0 盘组 | node3/node4 各 11 盘 | **不得拆、不得改 strip** |
+| 源码 | `be10be29` | **不得改任何一行** |
+
+**⇒ 本单一律用「临时进程 + 内存盘」，跑完全部清理，环境回到执行前状态。**
+
+## 2. 资源预检（**不过就停手**）
+
+1. `cat /proc/meminfo | grep -i huge`，记 `HugePages_Free`
+   - **一个最小 `nvmf_tgt` 约需 512 MiB**（256 个 2 MiB 页）
+   - **`HugePages_Free < 400` ⇒ 停手回执**，不要抢占在建实验的页
+2. 端口占用：`ss -lntp | grep -E ":4459|:50057"`，被占则换（4460 / 50058）
+3. 确认 SPDK 的 `rpc.py` 可用（node3 上 target A 在用，路径应在 `/home/*/nof/spdk*/scripts/rpc.py`）
+
+## 3. 执行：两级验证，A 不过不做 B
+
+### A 段（最小验证：客户端是否依赖 nsid=1）
+
+**只挂一个 namespace，且 nsid 显式设为 2，不挂 nsid=1。**
+
+```bash
+# 1) 临时 target（独立 shm-id、独立端口，避开 target A）
+nvmf_tgt -i 2 -m 0x3 ...            # shm-id=2，核掩码另选，不与 3329243 重叠
+# 2) 造内存盘（不占物理盘），size 可先给 512 MiB
+rpc.py bdev_malloc_create -b M167 512
+# 3) 子系统与 listener
+rpc.py nvmf_create_transport -t URMA
+rpc.py nvmf_create_subsystem nqn.2026-12.test:nof167 -a -s NOF167
+rpc.py nvmf_subsystem_add_ns nqn.2026-12.test:nof167 M167 -n 2     # ← nsid=2，不挂 1
+rpc.py nvmf_subsystem_add_listener nqn.2026-12.test:nof167 -t URMA -a <node3_ip> -s 4459
+```
+
+**然后起独立 master（独立 cluster_id，独立 etcd 前缀，oplog 关）：**
+
+```bash
+MC_STORE_PARTITION_SLOT_COUNT=1 \
+SPDK_URMA_DEV_NAME=udmac0d1e2 \
+SPDK_URMA_CAPSULE_TRANSPORT=urma \
+mooncake_master --rpc_port=50057 --cluster_id=nof167 --enable_oplog=false
+```
+
+> **必须带全 `MC_STORE_PARTITION_SLOT_COUNT=1`**（NOF-094 教训：漏了会让 master 不持有 slot，所有读返回 `SLOT_NOT_OWNED`）。
+
+**注册并写入：**
+
+```bash
+nof_register nqn.2026-12.test:nof167 2 <node3_ip> 4459 URMA 127.0.0.1:50057 536870912
+# bench 以 plain 模式写 100 keys（4 MiB）到该 master
+```
+
+**判据 A：**
+
+| 结果 | 结论 |
+|---|---|
+| **100 keys 写入成功、读回校验通过** | **客户端不依赖 nsid=1**，支持任意 nsid ⇒ 进 B 段 |
+| 连不上 / `SEGMENT_NOT_FOUND` / 写入失败 | 客户端固定找 nsid=1 ⇒ **A 段失败，停手回执，不要再做 B** |
+
+### B 段（验证能否区分两个 ns）
+
+**A 通过后，在同一个临时 target 上加 nsid=1，两个 ns 各注册一个 PSegment：**
+
+```bash
+rpc.py bdev_malloc_create -b M167b 512
+rpc.py nvmf_subsystem_add_ns nqn.2026-12.test:nof167 M167b -n 1
+nof_register nqn.2026-12.test:nof167 1 <node3_ip> 4459 URMA 127.0.0.1:50057 536870912
+nof_register nqn.2026-12.test:nof167 2 <node3_ip> 4459 URMA 127.0.0.1:50057 536870912
+```
+
+写入 100 keys 后，**从 target 侧统计两个 namespace 各自的 IO 计数**（`nvme_urma` 的 trace，或 `bdev_malloc` 的 stats）：
+
+| 结果 | 结论 |
+|---|---|
+| **两个 ns 都有 IO** | 客户端能区分 ⇒ **方案可行，可以进入 8 块 / 11 块实验** |
+| **只有 nsid=1 有 IO** | 客户端全部落到 nsid=1 ⇒ **需要改代码**（改 `openSegment` 的 endpoint 解析） |
+
+## 4. 清理（**必做，跑完立刻执行**）
+
+1. 停临时 target（`-i 2` 那个进程）与临时 master（`--cluster_id=nof167`）
+2. **只删自己的前缀**：`/cvm/nof167/`、`/oplog/nof167/`（如果 oplog 关了就只删 `/cvm/`）
+3. **不得删** `/cvm/plain_nof135p/`、`/oplog/plain_nof135p/` 等现有前缀
+4. 确认 `HugePages_Free` 回到执行前水平
+5. 确认 target A（PID 3329243）与 master（2509048/2509051）**PID 未变**
+
+## 5. 回执必答（第一行）
+
+A 段通过还是不通过；B 段是否执行、两个 ns 的 IO 各多少；`HugePages_Free` 前后值；临时进程是否已清理；现有 target/master 的 PID 是否未变；有无失败。
+
+**若 A 段通过、B 段显示只有 nsid=1 有 IO ⇒ 明确写「客户端需要改代码」，并给出你观察到的证据（哪个 ns 的计数、多少）。**
+
+## 6. 边界
+
+- **禁止重启 target A、禁止停 master `plain_nof135p`、禁止改 RAID0、禁止改源码。**
+- **禁止用 4457 端口和现有 NQN**（必须用 4459 / `nqn.2026-12.test:nof167`）。
+- **禁止删任何非 `nof167` 前缀的 etcd 键。**
+- 内存盘大小先给 512 MiB，**若 HugePages 紧张可降到 256 MiB**，但要在回执写明。
+- 只写 100 keys，不写 60k，避免污染与耗时。
+- 产物 `run/nof167_*.txt`（≤3 个、每个 ≤1MB）。
+- 资源预检不过（HugePages < 400 或端口被占且无替代）⇒ **停手回执**，不要强占。
 
 ---
 
