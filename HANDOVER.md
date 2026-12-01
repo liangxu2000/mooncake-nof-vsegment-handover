@@ -7352,12 +7352,25 @@ ls -l run/ | grep -iE "nof172|read|arm"
 
 | 臂 | 客户端 bench（node2） | target（node3 + node4） | 结构 |
 |---|---|---|---|
-| **A 臂：RAID 模式** | `SPDK_URMA_EID_INDEX=1`（E1） | `SPDK_URMA_EID_INDEX=0`（E0） | 11 盘 RAID0 → 1 ns → 2 个 PSegment，`member_count=2`、`stripe=2 MiB` |
+| **A 臂：RAID 模式** | `SPDK_URMA_EID_INDEX=1`（E1） | `SPDK_URMA_EID_INDEX=0`（E0） | 11 盘 RAID0 → 1 ns → 2 个 PSegment，`member_count=2`、**`stripe=128 KiB`** |
 | **B 臂：独立 SSD 模式** | `SPDK_URMA_EID_INDEX=1`（E1） | `SPDK_URMA_EID_INDEX=0`（E0） | 11 盘各自独立 → 11 ns → 22 个 PSegment，`member_count=22`、`stripe=128 KiB` |
 
-**⇒ 两臂 EID 完全相同，唯一变量是「有没有 RAID 层」。**
+**⇒ 两臂 EID 相同、stripe 相同，唯一变量是「有没有 RAID 层」。**
 
-**⇒ 关键对照**：两臂每 key 都是 **32 个 128 KiB 子 IO**（RAID：2 child × 16；独立：32 child × 1），**盘看到的 IO 数与大小完全一致，只是分布不同**。
+**⇒ 关键对照：两臂都是 32 个 child × 1 个 128 KiB IO = 32 个 128 KiB 子 IO。**
+
+| 项 | RAID 模式 | 独立 SSD 模式 |
+|---|---|---|
+| child 数 | **32** | **32** |
+| 每 child 的 IO 数 | **1** | **1** |
+| **task 数** | **32** | **32** |
+| 每 key 总 IO | **32** | **32** |
+| IO 大小 | **128 KiB** | **128 KiB** |
+| **唯一差异** | 32 个 child 落在 **2 个 PSegment**（各 16 个） | 32 个 child 落在 **22 个 PSegment** |
+
+**⇒ child 数、task 数、IO 数、IO 大小四项全同 ⇒ 这轮是纯结构对照，不夹杂 task 数的影响。**
+
+**⇒ 说明：不测 `stripe=2 MiB` 的 RAID 臂（各取最优配置那种），用户 2026-12-01 19:44 决定只测这两臂。**
 
 ## 2. 当前环境状态（**先核对再动手**）
 
@@ -7395,7 +7408,7 @@ etcdctl endpoint status --write-out=table     # dbSize 应明显下降
 
 | 步 | 操作 | 注意 |
 |---|---|---|
-| 1 | 起 master：`--cluster_id=vseg_nof174a --rpc_port=50056 --vsegment_member_count=2 --vsegment_stripe_size=2097152 --vsegment_member_extent_size=274877906944 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，oplog 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1`、`SPDK_URMA_DEV_NAME=udmac0d1e2`、`SPDK_URMA_CAPSULE_TRANSPORT=urma` |
+| 1 | 起 master：`--cluster_id=vseg_nof174a --rpc_port=50056 --vsegment_member_count=2 --vsegment_stripe_size=131072 --vsegment_member_extent_size=274877906944 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，oplog 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1`、`SPDK_URMA_DEV_NAME=udmac0d1e2`、`SPDK_URMA_CAPSULE_TRANSPORT=urma`。**`stripe=131072`（128 KiB）是关键**：与 B 臂对齐，使两臂 task 数都是 32 |
 | 2 | `nof_register` 两 target 各 1 个 PSegment（512 GiB） | 用 master 实际绑定 IP |
 | 3 | **核验 master 能拿到容量**：`nof_segment_total_capacity_bytes` 不得为 0 | **为 0 说明 master 早于 target 启动 ⇒ 按 §7 重来** |
 | 4 | 写数据：**`--num_keys=30000`**（2 段） | **判完成只看日志 `Processed 30000/30000`，不看 metrics** |

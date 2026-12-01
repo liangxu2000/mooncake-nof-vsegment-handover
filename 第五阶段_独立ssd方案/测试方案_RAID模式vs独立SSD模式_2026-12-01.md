@@ -35,14 +35,20 @@
 | namespace 数 | 2（每节点 1） | **22（每节点 11）** |
 | PSegment 数 | 2 | **22** |
 | `member_count` | 2 | **22** |
-| `stripe_size` | 2 MiB | **128 KiB** |
-| 每 key child 数 | 2（各 2 MiB） | **32（各 128 KiB）** |
-| 每 child 的 NoF IO 数 | 16 | **1** |
+| **`stripe_size`** | **128 KiB** | **128 KiB** |
+| **每 key child 数** | **32（各 128 KiB）** | **32（各 128 KiB）** |
+| **每 child 的 NoF IO 数** | **1** | **1** |
+| **task 数** | **32** | **32** |
 | **每 key 总 IO** | **32** | **32** |
 | **IO 大小** | **128 KiB** | **128 KiB** |
+| **唯一差异** | 32 个 child 落 **2 个 PSegment**（各 16 个） | 32 个 child 落 **22 个 PSegment** |
 | IO 分到盘的方式 | RAID0 内部按 256 KiB 窗口轮转 | vsegment 按 22 个 member 轮转 |
 
-**⇒ 关键：两种模式最终发到盘上的 IO 数量和大小完全相同（32 × 128 KiB），差别只在「怎么分到盘」。**
+**⇒ 关键：child 数、task 数、IO 数、IO 大小四项全同（32 × 128 KiB），唯一差异是「32 个 child 落在几个 PSegment 上」。**
+
+**⇒ 为什么 RAID 臂也设 128 KiB：** 若用 2 MiB，RAID 臂只有 2 个 child / 2 个 task，与独立臂的 32 个不对齐，会把「task 数量的影响」混进对比。**统一 128 KiB 后是纯结构对照。**
+**⇒ 代价：** RAID 臂的 `nof_prepare` 会因 task 变多而上升（历史实测 prepare ≈10.5µs/key 是按 task 累加），这是为对照干净付出的代价。
+**⇒ 不测 `stripe=2 MiB` 的 RAID 臂**（用户 2026-12-01 19:44 决定）。
 
 ### 2.3 测试参数（**两臂完全一致**）
 
@@ -133,7 +139,7 @@ device->context = urma_create_context(selected, device->eid_index);
   node3 收 21 个，node4 收 11 个  ⇒ 节点层 21:11
 ```
 
-**对比 RAID 模式：2 个 child 各 2 MiB，node3/node4 各 16 个 IO，完全均匀（16:16）。**
+**对比 RAID 模式：32 个 child 轮转分给 2 个 member ⇒ node3/node4 各 16 个，**完全均匀（16:16）**，且每 key 32 个 child 对半分。
 
 **⇒ 这个偏差会影响结果，但它属于「独立 SSD 模式在这个 stripe 下的固有特性」。** 已确认可接受，照测，在结论里标注。
 
@@ -244,7 +250,7 @@ device->context = urma_create_context(selected, device->eid_index);
 | 2 | `./target_nvme_takeover.sh -d <11 块盘> -R 256` | strip 256 KiB |
 | 3 | 核验 `nvmf_get_subsystems` 应只有 nsid 1 | |
 | 4 | 注册 2 个 PSegment（node3 一个、node4 一个，各 512 GiB） | 用 master 实际绑定 IP，不用 127.0.0.1 |
-| 5 | 起 master：`--vsegment_member_count=2 --vsegment_stripe_size=2097152 --vsegment_member_extent_size=274877906944 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，`oplog` 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1` |
+| 5 | 起 master：`--vsegment_member_count=2 --vsegment_stripe_size=131072 --vsegment_member_extent_size=274877906944 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，`oplog` 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1`。**`stripe=131072`（128 KiB）是关键**：与独立 SSD 臂对齐，使两臂 task 数都是 32 |
 | 6 | 写 60,000 keys，验 `Keys=60000` | 写前查 etcd dbSize 余量 |
 | 7 | 读 6 轮，逐轮记录 | 客户端设 `SPDK_URMA_EID_INDEX=1` |
 
