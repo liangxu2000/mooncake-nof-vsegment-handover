@@ -7859,6 +7859,151 @@ NOF-174 的 A 段（RAID + stripe=128 KiB）跑出 **P50 605.27µs**，比历史
 - 不得改源码、不得改 `/etc/spdiag/spdiag.conf`。
 - 产物 `run/nof176_*.txt`（≤4 个、每个 ≤1MB）。
 
+---
+
+# NOF-177（**续查：node4 在 11 ns 下首条 admin 队列就 EIO** · 2026-12-01 20:30 派）
+
+## 0. 已知与未知
+
+**已锁定（NOF-175 步骤 1）：**
+
+| 组 | 端 | ns 数 | 结果 |
+|---|---|---|---|
+| 1 | **node4** | **11** | **失败，首个 attach 即 EIO** |
+| 2 | node3 | 11 | **成功（110 queries, 0 failed）** |
+| 3 | node4 | 1 | **成功（2 queries）** |
+
+**失败链**：`err=-5 (EIO)` 发生在**第一条 admin 队列完成**时 → qpair 0 fatal → `CQ transport error -6` → ctrlr failed → `rc=-19`。
+
+**已排除**：22-controller 总量上限、controller 数、node4 硬件故障。
+
+**⇒ 本单要回答：为什么同一份配置在 node4 就要挂？**
+
+## 1. ⚠️ 一条判读纠正（**影响本单方向**）
+
+回执写「node4 target 日志在失败时刻无任何记录 ⇒ 失败发生在到达 target 之前」。
+
+**⇒ 这个推论不成立。** `SPDK_URMA_STAGE_TARGET_SINK=quiet` 就在压日志，**日志静默不能证明包没到 target。**
+
+**⇒ 本单必须把 node4 的日志级别放开再复现一次，才能判断方向。**
+
+## 2. 执行顺序（**严格按此顺序，每级有结论就停**）
+
+### 步骤 A：核 hostnqn（**最便宜，纯读**）
+
+```bash
+# 客户端
+cat /etc/nvme/hostnqn 2>/dev/null
+tr '\0' '\n' < /proc/<bench_pid>/environ | grep -i hostnqn || echo "未设"
+# 跑两次同一命令，看 NQN 是否每次不同（若每次随机生成，就是问题）
+
+# target 侧看到的是什么
+rpc.py -s <node4 socket> nvmf_subsystem_get_controllers <NQN>
+```
+
+**判据**：两端 NQN 一致 ⇒ 排除此项，进步骤 B；不一致或每次变化 ⇒ **就是它，停手回报**。
+
+（NOF-174 回执曾出现 target 侧 `...daec15e4`、客户端报错行 `...a56981bf`，两次运行可能不同 NQN，未验证。）
+
+### 步骤 B：查 `num_io_queues=1024` 能不能配（**读代码，不改动**）
+
+**失败日志里这一行可疑：**
+
+```
+NVMe ctrlr opts: num_io_queues=1024, io_queue_size=256, io_queue_requests=512, admin_queue_size=32
+```
+
+**⇒ 客户端申请 1024 个 IO queue，而 target 侧 `max_io_qpairs_per_ctrlr=127`。**
+
+**⇒ 先查有没有现成开关，再谈改：**
+
+```bash
+# bench 的 help 里有没有相关参数
+<bench> --help 2>&1 | grep -iE "queue|qpairs|io_queue" 
+
+# 源码里 num_io_queues 从哪来
+grep -rn "num_io_queues\|io_queues" <Mooncake 源码>/mooncake-store/src/*.cpp \
+  <Mooncake 源码>/mooncake-store/include/*.h 2>/dev/null | head -20
+
+# SPDK 侧默认值与上限
+grep -rn "num_io_queues" <SPDK 源码>/lib/nvme/nvme_ctrlr.c <SPDK 源码>/lib/nvme/nvme_internal.h | head -10
+```
+
+**判据**：
+
+| 结果 | 下一步 |
+|---|---|
+| **有现成 env/参数可配** | 进步骤 C：把它降到 128 或 64，重试 node4 的 11 ns |
+| **没有，要改代码** | **停手回报**，不要为诊断改代码（那是另一个量级的变更） |
+
+### 步骤 C：降 `num_io_queues` 后重试（**仅当步骤 B 找到开关**）
+
+**⇒ 只改 bench 侧，不动 target。**
+
+**判据**：11 ns 全部 attach 成功 ⇒ **锁定「IO queue 申请数超出资源余量」**；仍失败 ⇒ 进步骤 D。
+
+### 步骤 D：放开 node4 日志级别，复现一次
+
+**这是本单的核心动作**（因为 §1 那条推论没被验证过）。
+
+```bash
+# 停 node4 target，以非 quiet 的日志级别重启，保留 11 ns 配置
+# 关键：设 SPDK_URMA_STAGE_TARGET_SINK（node3 有、node4 没有），以及其它 trace 变量
+SPDK_URMA_STAGE_TARGET_SINK=<非 quiet 值> \
+SPDK_URMA_TRACE_ENTRIES=262144 \
+SPDK_URMA_TARGET_DUMP_SEC=10 \
+<重启 node4 target，不加 -R>
+```
+
+**⇒ 然后重跑一次挂 11 ns 的 attach。**
+
+**判据**：
+
+| 结果 | 结论 |
+|---|---|
+| **target 侧出现错误日志** | **推翻「失败在到达 target 之前」**，问题在 target，按日志定位 |
+| **仍然零记录** | 才可初步认为失败在客户端侧，进步骤 E |
+
+### 步骤 E：扩 node4 大页（**最后手段，且要先算账**）
+
+**⇒ 先查，不满足就不动：**
+
+```bash
+free -g
+cat /proc/meminfo | grep -iE "huge|memtotal|memavailable"
+sysctl vm.nr_hugepages
+```
+
+**判据**：`MemAvailable` 足够把 `nr_hugepages` 从 8,768 提到 22 万（约 +420 GiB）⇒ 可试；**否则停手回报，不要冒险挤死 node4 上的 master/etcd。**
+
+## 3. 环境准备（**最小改动**）
+
+**当前两个 target 都是 RAID0（1 ns）。要做本单的测试，只需改一端：**
+
+| 端 | 目标状态 | 理由 |
+|---|---|---|
+| **node4** | **11 ns（不加 `-R`）** | 失败发生在这一端 |
+| **node3** | **保持 RAID0（1 ns）** | 不动，减少变量 |
+
+**⇒ 停 master → 重启 node4 target（无 `-R`）→ 起一个临时 master（cluster 名 `vseg_nof177`，`member_count=11`）→ 注册 node4 的 11 个 ns → 探针 attach。**
+
+**⇒ node3 的段不注册**（避免客户端连过去干扰判读）。
+
+**⇒ 探针只写 2~10 keys，不写 60k。**
+
+## 4. 回执必答（第一行）
+
+**走到了哪一步**；**hostnqn 是否两端一致**；**`num_io_queues` 有没有现成开关**；**步骤 D 放开日志后 target 侧是否有记录**（这一条最关键）；node4 大页/内存余量数字；**给出明确结论：问题在客户端侧还是 target 侧，卡在什么资源上。**
+
+## 5. 边界
+
+- **不改源码**（步骤 B 若发现只能改代码，停手回报）。
+- node3 保持 RAID0 不动。
+- 探针只写 2~10 keys，不写 60k。
+- 扩大页前必须先算 `MemAvailable`，不够不试。
+- 只删本单 `vseg_nof177` 前缀，**不得碰 `vseg_nof176`（RAID-2M 基准数据，要留）与 `plain_nof135p`**。
+- 产物 `run/nof177_*.txt`（≤4 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
