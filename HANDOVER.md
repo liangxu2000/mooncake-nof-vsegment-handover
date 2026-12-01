@@ -6636,6 +6636,93 @@ A1/A2/A3 的实际结果（尤其 **etcd 是否健康、`/cvm/` 键数、`/oplog
 - **恢复并验证通过之前，不得开始 8 块 / 11 块实验。**
 - 产物 `run/nof168_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-169（**取件：target 启动脚本与当前 NS 挂载现状** · 只读 · 2026-12-01 15:16 派）
+
+## 0. 为什么派这单
+
+第五阶段要做「独立 SSD 模式」（11 块盘各自暴露为一个 namespace，注册成 11 个 PSegment）。
+
+**要把现有的 target 启动流程从「11 盘 → RAID0 → 1 个 ns」改成「11 盘 → 11 个 ns」，必须先看到现在的脚本长什么样。**
+
+已知的 RPC 序列（HANDOVER.md:3506 记录）：
+
+```text
+iobuf → framework_start_init
+  → bdev_nvme_attach_controller × 11
+  → nvmf_create_transport（URMA）
+  → nvmf_create_subsystem（NQN）
+  → bdev_raid_create -r raid0 -z 256
+  → nvmf_subsystem_add_ns
+  → nvmf_subsystem_add_listener -t URMA -f IPv4 -a node3 -s 4457
+```
+
+**⇒ 但这是文字记录，不是脚本原文。改之前必须拿到真东西。**
+
+## 1. 要取的东西（**只读，不改任何文件**）
+
+### 1.1 target 启动脚本全文
+
+用户提到一个 `target_takeover.sh`。请找到并**原样贴出全文**（含注释），并给出：
+
+- 绝对路径
+- `md5sum`
+- 文件行数
+- **如果有多个同名/近似名的脚本（如 `*takeover*.sh`、`*target*.sh`、`*nof*.sh`），全部列出并说明哪个是当前真正在用的**
+
+```bash
+find / -name "target_takeover.sh" 2>/dev/null
+find / -name "*takeover*.sh" 2>/dev/null | head -20
+```
+
+### 1.2 判断"哪个是当前真正在跑的"
+
+用运行中 target 的 cmdline 反推：
+
+```bash
+pgrep -af nvmf_tgt
+ls -l /proc/<PID>/cwd
+ls -l /proc/<PID>/exe
+tr '\0' ' ' < /proc/<PID>/cmdline; echo
+```
+
+**⇒ 目标是确认：现在这套 target 到底是用哪个脚本起的、脚本在哪。**
+
+### 1.3 当前 11 块盘的 BDF 与 bdev 名字
+
+```bash
+# 每块盘的 PCI 地址
+for d in /sys/class/nvme/nvme*; do echo "$d -> $(readlink -f $d/device)"; done
+
+# target 侧当前 bdev 列表与 RAID 信息
+rpc.py -s <target 的 rpc socket> bdev_get_bdevs
+rpc.py -s <target 的 rpc socket> bdev_raid_get_bdevs
+```
+
+**⇒ 需要：11 块盘各自的 BDF（`0000:xx:00.0` 形式）、attach 后的 bdev 名（`Nvme0n1` 之类）、RAID0 bdev 的名字与 strip 设置。**
+
+### 1.4 当前 namespace 现状
+
+```bash
+rpc.py -s <socket> nvmf_get_subsystems
+```
+
+**⇒ 需要：NQN、当前挂了几 ns、nsid 与 bdev 的对应、listener 的 `adrfam` 是否为 `IPv4`。**
+
+## 2. 回执必答（第一行）
+
+**`target_takeover.sh` 的绝对路径 / md5 / 行数**；当前 target 用的是哪个脚本（若是它，直接确认；若不是，说明真正的入口是哪个）；11 块盘的 BDF 与 bdev 名对照表；当前 ns 数量与 NQN；有无失败。
+
+**正文请把脚本全文放在代码块里原样贴出**（不要摘要、不要省略），后续要基于它给 diff。
+
+## 3. 边界
+
+- **严格只读**：不改任何脚本、不重启 target、不动 namespace、不注册/反注册。
+- 不要新建 cluster、不要改 etcd。
+- 若 target 没在跑（进程不在），**只贴脚本文件内容**，rpc 部分记 `[未取]`，不要为了取 rpc 而启动 target。
+- 产物 `run/nof169_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
