@@ -7679,6 +7679,103 @@ grep -n "Failed to attach NoF controller" <bench 日志>
 
 # NOF-176（**复现 228.61：RAID-2M 基准臂 + 环境回归验证** · 2026-12-01 20:11 派）
 
+> **【2026-12-01 20:28 裁决 · 环境正常 · B 段失败锁定到 node4+11ns】**
+>
+> ### 1. NOF-176：环境正常，**605µs 可完全归因于 stripe**
+>
+> | 项 | 值 |
+> |---|---|
+> | keys / evicted | **60,000 / 0** ✅ |
+> | **P50（6 轮）** | **224.96µs**（spread 10.96%） |
+> | Avg | 231.33（spread 8.76%） |
+> | 与 NOF-143（230.31） | **−2.32%** |
+> | 与 NOF-172（218.48） | **+2.97%** |
+>
+> **⇒ 三个独立会话（11-27 / 12-01 A 臂 / 12-01 本次）都落在 218–230µs，偏差 ≤3%。环境正常。**
+>
+> **⇒ 因此 NOF-174 A 段的 605.27µs 可以**完全归因于 stripe 128 KiB（task 2→32）**，不含环境劣化成分。**
+>
+> **⇒ 这条结论确定了第五阶段的关键事实：task 数从 2 增到 32，代价约 +380µs（≈2.7 倍）。** 独立 SSD 模式在 `stripe=128 KiB` 下必然付这个代价。
+>
+> **⇒ `RAID-2M` 基准臂数据到手：P50 224.96 / Avg 231.33（6 遍，spread 10.96%）。**
+>
+> **偏差**：spread 10.96% > 5%。逐轮 P50 = 226.44 / 239.88 / 218.96 / 215.99 / 215.22 / 233.25，**呈高低交替、无单调趋势 ⇒ 判为随机抖动而非时漂**，可接受。P99 spread 44.47%（r2/r3 的 268.91/280.66 与其余 408–434 分群）⇒ **P99 本轮不可用**。
+>
+> ### 2. NOF-175 步骤 1：问题锁定到「node4 + 11 ns」，但**不是** controller/qpair 上限
+>
+> | 组 | 端 | ns 数 | Attaching | Attached | 结果 |
+> |---|---|---|---|---|---|
+> | 1 | **node4** | **11** | 1 | **0** | **失败，首个 attach 就 EIO** |
+> | 2 | **node3** | **11** | 1 | **1** | **成功（110 queries, 0 failed）** |
+> | 3 | **node4** | 1 | 1 | 1 | **成功（2 queries）** |
+>
+> **⇒ 三条排除：**
+> 1. **不是「22 个 controller 总量上限」** —— 单端测试时每端只有 1 个 controller
+> 2. **不是 controller 数** —— `Attaching to` 每端仅 1 行
+> 3. **不是 node4 硬件坏** —— node4 单 ns 完全正常
+>
+> **⇒ 失败链精确：**
+> ```
+> nvme_urma.c:1199 capsule completion error routed to qpair qid=0: err=-5 (EIO)
+> nvme_urma.c:1540 URMA qpair 0: fatal rc=-5, disconnecting for reconnect
+> nvme_qpair.c:914  CQ transport error -6
+> ctrlr → failed state → rc=-19 (ENODEV)
+> ```
+> **⇒ 发生在**第一条 admin 队列完成**时，不是数据传输阶段。**
+>
+> ### 3. ⚠️ 一处判读要纠正：「target 日志零记录」≠「失败在到达 target 之前」
+>
+> 回执写「node4 target 日志在失败时刻无任何记录 ⇒ 失败发生在到达 target 之前」。
+>
+> **⇒ 这个推论不成立。** 只能说明**该日志级别下没有输出**，不能证明包没到 target。
+> **⇒ 若 target 日志级别偏低（`SPDK_URMA_STAGE_TARGET_SINK=quiet` 就在压日志），失败完全可能发生在 target 侧而无记录。**
+>
+> **⇒ 这一条直接影响下一步方向：不能因为「日志没记录」就排除 target 侧原因。**
+>
+> ### 4. 两端环境差异（**改按因果优先级排序**）
+>
+> | 差异 | node3 | node4 | 可疑度 |
+> |---|---|---|---|
+> | **客户端 `num_io_queues`** | 1024（申请） | 1024（申请） | **高**：比 `max_io_qpairs_per_ctrlr=127` 大 8 倍，两端一致但资源余量不同 |
+> | **HugePages_Total** | 227,256（444 GiB） | **8,768（17.1 GiB）** | **高**：node4 起 target 后 Free 仅 4,480 页（8.75 GiB） |
+> | `SPDK_URMA_TRACE_ENTRIES` | 262144 | **无** | 中 |
+> | `SPDK_URMA_STAGE_TARGET_SINK` | quiet | **无** | 中（决定日志多寡，正是 §3 的问题） |
+> | `SPDK_URMA_TARGET_DUMP_SEC` | 10 | **无** | 低 |
+>
+> **⇒ 大页差异是当前最可疑的一项，但也最难改（要重启 node4 的 target，而 node4 上还有 master + etcd）。**
+>
+> ### 5. 三个待决策的答复
+>
+> | # | 问题 | 决定 |
+> |---|---|---|
+> | **1** | NOF-175 是否继续步骤 2–5 | **继续，但顺序要改**（见 §6） |
+> | **2** | node4 大页是否可动 | **可动，但必须先算账**：查 node4 物理内存总量与当前占用，确认扩到 22 万页不会挤死 master/etcd。**若余量不足，不要动** |
+> | **3** | 新建 3 个 175 集群算不算越界 | **不算。** 客户端从 master 元数据发现 endpoint，不新建 master 就无法只连一端 —— 这是步骤 1 的必要条件，且已清理 |
+>
+> ### 6. 下一步：按成本从低到高，**先做最便宜的**
+>
+> | 步 | 做什么 | 成本 | 若成立则 |
+> |---|---|---|---|
+> | **1** | **降客户端 `num_io_queues`**（1024 → 更小，如 128 或 64）再 attach node4 的 11 ns | **最低，只改 bench 侧 env，不动 target** | 锁定「IO queue 申请数 > 资源余量」 |
+> | **2** | **核 hostnqn**（客户端 vs target 侧 `nvmf_subsystem_get_controllers`） | 低 | 若不一致，是 NQN 生成问题 |
+> | **3** | **提高 node4 日志级别**（设 `SPDK_URMA_STAGE_TARGET_SINK` 等），复现一次看 target 是否有记录 | 中（要重启 node4 target） | 推翻 §3 的错误推论，直视 target 侧 |
+> | **4** | **扩 node4 大页**再试 | 高（要重启 target + 有挤死 master 风险） | 锁定大页不足 |
+>
+> **⇒ 必须按 1→2→3→4 顺序，每一级有结论就停。** 直接跳到 4 代价最大且可能白折腾。
+>
+> ### 7. 环境末态（20:27）
+>
+> ```text
+> etcd     PID 3959557   health ok   dbSize 2.4916 GB / 8 GiB
+> master   PID 4043034   cluster=vseg_nof176   member_count=2   keys=60000
+> targetB  PID 4042790   ns=[1]  RAID0 online 11  uuid e3d5ebcb…  eid=0
+> targetA  PID 4165133   ns=[1]  RAID0 online 11  uuid 2c5bf1f2…  eid=0
+> 前缀: vseg_nof176（2 段 + oplog）、vseg_nof174a（8/63810，保留）、plain_nof135p（60398，未动）
+> ```
+>
+> **⇒ 注意：两个 target 已回到 RAID0（1 ns）状态，B 段的 11 ns 现场已不在。**
+> **⇒ 若要做 §6 的步骤 1/3，需要重新把 node4 起成 11 ns（只改 node4 一端即可，node3 保持 RAID0）。**
+
 ## 0. 为什么派这单
 
 NOF-174 的 A 段（RAID + stripe=128 KiB）跑出 **P50 605.27µs**，比历史 228.61 慢 2.77 倍。**这个差距全部来自 stripe（2 MiB → 128 KiB，task 2→32），但也可能掺了环境劣化。**
