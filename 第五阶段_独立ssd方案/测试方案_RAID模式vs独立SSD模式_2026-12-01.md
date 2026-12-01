@@ -51,11 +51,13 @@
 | **EID** | **E1**：仅 bench 客户端设 `SPDK_URMA_EID_INDEX=1`，**target 保持 EID0** |
 | **并发** | **单并发：T1 / batch 1**（threads=1、batch_size=1） |
 | key 大小 | 4 MiB |
-| keys 数 | **60,000**（每轮读一遍约 20 s） |
+| keys 数 | **60,000 total**。⚠️ **vsegment 下 `--num_keys` 是「每段」计数**，2 段时须给 **`--num_keys=30000`**（README §4.4 已写明）；写完必须核 `master_key_count=60000`，不是 60000 就重写 |
+| 每轮读一遍 | 约 20 s |
 | 数据总量 | 234.1 GiB 逻辑 |
 | warmup | 128 |
 | qpairs | 4 |
-| verify | false |
+| verify | false（若临时开启校验，必须同时加下一条） |
+| **segment placement 校验** | **必须 `--strict_segment_placement=false`** —— 源码 `stress_cluster_bench.cpp:1500` 调 `VerifySegments(read_segments)` 时未传 `use_vsegment`（恒 false），`:3139/3143` 会把 vsegment 副本判成 `wrong-type`；关掉 strict 后 rc=0、零错误。**这是基准自身的缺陷，不是数据问题，不要再排查** |
 | 诊断开关 | 关 |
 | 访问顺序 | sequential |
 | NoF chunk | `MC_NOF_SUBMIT_CHUNK_BYTES=131072` |
@@ -207,9 +209,11 @@ device->context = urma_create_context(selected, device->eid_index);
 |---|---|---|
 | 1 | 客户端支持 nsid ≠ 1 | ✅ NOF-167 已验证 |
 | 2 | target 脚本支持多 ns | ✅ 不加 `-R` 即可 |
-| 3 | master + etcd + target 链路可用 | ⚠️ **需先恢复（NOF-168）** |
+| 3 | master + etcd + target 链路可用 | ✅ NOF-168 已恢复（etcd 健康、两 target 在线） |
+| 4 | **数据量正好 60,000** | ⚠️ **NOF-168 写成了 78,240**（`--num_keys` 给了 60000 但它是每段计数，2 段×39,120 轮）⇒ **必须重写**，78,240 不得用于任何对比 |
+| 5 | **vsegment 同簇重启恢复** | ⚠️ **不可用**：checkpoint 22.1 MiB > `kMaxOpLogPayloadSize=10 MiB` ⇒ `SLOT_MIGRATING`。**每次恢复只能新建 cluster**，cluster 名会累积，属正常现象 |
 
-**⇒ 前置 3 未通过前，不得开始本方案。**
+**⇒ 前置 3 已满足；前置 4 未满足前，不得开始本方案。**
 
 ### 4.2 RAID 模式（对照）
 
