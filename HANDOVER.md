@@ -7336,6 +7336,134 @@ ls -l run/ | grep -iE "nof172|read|arm"
 - 若原始日志已被清理，**如实写「已不存在」**，不要用聚合值反推逐遍值。
 - 产物不用新建，直接贴回执即可。
 
+---
+
+# NOF-174（**第五阶段主线：RAID 模式 vs 独立 SSD 模式** · 2026-12-01 19:35 派）
+
+## 0. 为什么派这单
+
+第五阶段的核心问题：**去掉 RAID0 层、让 Mooncake 直接调度 22 块盘，端到端到底更快还是更慢。**
+
+**前置已全部解除**：客户端支持多 ns（NOF-167）、环境可用（NOF-168）、EID 基线已定（NOF-172：两臂无显著差异，固定为「客户端 bench E1 + target E0」）。
+
+**⇒ 本单就是跑正式对比。** 完整方案见 `第五阶段_独立ssd方案/测试方案_RAID模式vs独立SSD模式_2026-12-01.md`。
+
+## 1. 两臂定义（**EID 两端都要写全**）
+
+| 臂 | 客户端 bench（node2） | target（node3 + node4） | 结构 |
+|---|---|---|---|
+| **A 臂：RAID 模式** | `SPDK_URMA_EID_INDEX=1`（E1） | `SPDK_URMA_EID_INDEX=0`（E0） | 11 盘 RAID0 → 1 ns → 2 个 PSegment，`member_count=2`、`stripe=2 MiB` |
+| **B 臂：独立 SSD 模式** | `SPDK_URMA_EID_INDEX=1`（E1） | `SPDK_URMA_EID_INDEX=0`（E0） | 11 盘各自独立 → 11 ns → 22 个 PSegment，`member_count=22`、`stripe=128 KiB` |
+
+**⇒ 两臂 EID 完全相同，唯一变量是「有没有 RAID 层」。**
+
+**⇒ 关键对照**：两臂每 key 都是 **32 个 128 KiB 子 IO**（RAID：2 child × 16；独立：32 child × 1），**盘看到的 IO 数与大小完全一致，只是分布不同**。
+
+## 2. 当前环境状态（**先核对再动手**）
+
+| 对象 | 状态 |
+|---|---|
+| etcd | PID 3959557，health ok，dbSize 2.295 GB / quota 8 GiB |
+| master | PID 3976477，cluster **`vseg_nof172c`**（A2 半成品，34,375 keys）← **要清掉** |
+| target A（node3） | PID 3287605，`eid_index=0`，**RAID0 `-R 256`**，4457 |
+| target B（node4） | PID 3974269，`eid_index=0`，**RAID0 `-R 256`**，4457 |
+| 残留 cluster | `vseg_nof172a`（60k）、`vseg_nof172b`（60k）、`vseg_nof172c`（34,375） |
+
+**⇒ A 臂可以**直接复用**现有 target（已经是 RAID0），不用重启。**
+
+## 3. 清理（**只删本项目的 cluster 前缀**）
+
+```bash
+# 1) 停 master
+kill 3976477; sleep 3; pgrep -af "cluster.*vseg_nof172"   # 确认无残留
+
+# 2) 删三个已完成/半成品 cluster（腾 etcd 空间）
+etcdctl del --prefix /cvm/vseg_nof172a/
+etcdctl del --prefix /cvm/vseg_nof172b/
+etcdctl del --prefix /cvm/vseg_nof172c/
+etcdctl del --prefix /oplog/vseg_nof172a/
+etcdctl del --prefix /oplog/vseg_nof172b/
+etcdctl del --prefix /oplog/vseg_nof172c/
+
+# 3) 确认
+etcdctl endpoint status --write-out=table     # dbSize 应明显下降
+```
+
+**⇒ 严禁碰 `plain_nof135p` 等其他前缀。**
+
+## 4. A 段：RAID 模式（target 不用重启）
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 起 master：`--cluster_id=vseg_nof174a --rpc_port=50056 --vsegment_member_count=2 --vsegment_stripe_size=2097152 --vsegment_member_extent_size=274877906944 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，oplog 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1`、`SPDK_URMA_DEV_NAME=udmac0d1e2`、`SPDK_URMA_CAPSULE_TRANSPORT=urma` |
+| 2 | `nof_register` 两 target 各 1 个 PSegment（512 GiB） | 用 master 实际绑定 IP |
+| 3 | **核验 master 能拿到容量**：`nof_segment_total_capacity_bytes` 不得为 0 | **为 0 说明 master 早于 target 启动 ⇒ 按 §7 重来** |
+| 4 | 写数据：**`--num_keys=30000`**（2 段） | **判完成只看日志 `Processed 30000/30000`，不看 metrics** |
+| 5 | **核 `master_key_count == 60000`** | 不是 60000 就重写，不许往下走 |
+| 6 | 读 6 轮 | 客户端 `SPDK_URMA_EID_INDEX=1`；每轮记 `Avg/P50/P90/P99/Max/Min` |
+| 7 | 记录每轮 `failed` | 任何一轮 failed > 0 要标注 |
+
+## 5. B 段：独立 SSD 模式（**需重启两 target**）
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 停 master | **必须先停 master**（见 §7 顺序约束） |
+| 2 | 停两 target；**重启时不加 `-R`**（保留其它参数：`capsule=urma`、`dev=udmac0d1e2`、`SPDK_URMA_EID_INDEX=0`） | node3/node4 都要 |
+| 3 | **核验 `nvmf_get_subsystems` 应看到 nsid 1~11** | 少了说明某块盘没 attach 上，停手查 |
+| 4 | 起 master：`--cluster_id=vseg_nof174b --vsegment_member_count=22 --vsegment_stripe_size=131072 --vsegment_member_extent_size=68719476736 ...`（其余同上） | `extent=64 GiB` ⇒ 逻辑容量 1,408 GiB |
+| 5 | `nof_register` **22 次**（每节点 11 次，nsid 1~11，各 512 GiB） | 逐次检查 rc，任一失败即停 |
+| 6 | 核验 vsegment 建得起来：不报 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT` | 报这个说明有 ns 没注册成功 |
+| 7 | 写数据：**`--num_keys=30000`**，判完成看日志 | 同 A 段 |
+| 8 | **核 `master_key_count == 60000`** | 同上 |
+| 9 | 读 6 轮 | 客户端 `SPDK_URMA_EID_INDEX=1` |
+
+**⇒ B 段结束后，如需回滚到 RAID 模式，加 `-R 256` 重启两 target 即可。**
+
+## 6. 要收的指标（每臂每轮都记）
+
+| 指标 | 说明 |
+|---|---|
+| Avg / P50 / P90 / P99 / Max / Min | 逐轮记录，最后聚合 |
+| failed | 必须 0 |
+| 每 key 子 IO 数（实测） | A 臂预期 32，B 臂预期 32 |
+| target W9（每 IO，µs） | 两 target 分别给 |
+| node3 / node4 的 IO 数 | 验证是否 21:11（方案 §2.5 的预测） |
+| 22 个 ns 各自的 IO 数（B 臂） | 看是否真有盘闲着 |
+| etcd 增量 | 每段写前后 dbSize |
+
+## 7. 必须遵守的四条（前面都踩过）
+
+| # | 规则 | 后果 |
+|---|---|---|
+| **1** | **master 必须在 target 之后启动** | 顺序反了 ⇒ `nof_segment_total_capacity_bytes=0` ⇒ 读写全废 |
+| **2** | **`--num_keys=30000`**（每段），写完核 `master_key_count=60000` | 给 60000 会写 120,000 |
+| **3** | **必须 `--strict_segment_placement=false`** | 否则 vseg 副本被判 `wrong-type`，假错 200 条 |
+| **4** | **判写完成只看日志 `Processed N/N`** | metrics 滞后 ⇒ 误判 ⇒ 重复写 ⇒ eviction |
+
+## 8. 判据（**只判整体，不归因**）
+
+**先核数据量**：两臂都必须 `master_key_count == 60000`，否则该臂无效。
+
+| B 臂 P50 相对 A 臂 | 结论 |
+|---|---|
+| **≤ −5%（更快）** | 去 RAID 化有价值，后续再拆原因 |
+| **−5% ~ +5%** | 持平，看其他因素（故障域、调度灵活性） |
+| **≥ +5%（更慢）** | 明显更慢，第一嫌疑是方案 §2.5 的节点不均（21:11） |
+
+## 9. 回执必答（第一行）
+
+A/B 两臂的 `master_key_count` 是否都为 60000；两臂各自 6 轮的 Avg / P50 / P90 / P99（聚合）+ spread；B 臂 `nvmf_get_subsystems` 是否见到 nsid 1~11；B 段 22 次注册有无失败；两 target 重启前后 PID / md5 / RAID0 UUID；etcd dbSize 前后值；§6 的配套指标是否收齐；有无失败。
+
+## 10. 边界
+
+- **唯一变量是「有没有 RAID 层」**，EID 两臂相同、key 大小相同、并发相同、轮次相同。
+- 删 etcd 前缀**只许删 `vseg_nof172*` 与本单 `vseg_nof174*`**，不得碰 `plain_nof135p`。
+- 写前必查 etcd dbSize，**余量不足 1.5 GB 停手回执**。
+- 不得改源码、不得改 `/etc/spdiag/spdiag.conf`。
+- B 段重启 target 后若客户端连不上，先查 `capsule` / `transport` / `tp_type` 两端是否一致。
+- 若 B 段失败，**A 段数据仍然有效，不要重跑 A 段**。
+- 产物 `run/nof174_*.txt`（≤6 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
