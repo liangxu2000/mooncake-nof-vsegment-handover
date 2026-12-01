@@ -6282,129 +6282,200 @@ vsegment 规划参数（命令行）：
 
 ---
 
-# NOF-167（**验证客户端能否读写 nsid ≠ 1 的 namespace** · 完全隔离 · 2026-12-01 11:56 派）
+# NOF-167（**验证客户端能否读写 nsid ≠ 1** · **在 node2 上做** · 完全隔离 · 2026-12-01 14:15 修订）
 
 ## 0. 为什么派这单
 
-「去 RAID 化：一盤一 PSegment、member_count=11」方案（见 `第四阶段_node234/去RAID化_一盘一PSegment方案_2026-12-01.md`）的**唯一前置未知项**是：
+「去 RAID 化：一盤一 PSegment、member_count=11」方案（`第四阶段_node234/去RAID化_一盘一PSegment方案_2026-12-01.md`）的**唯一前置未知项**：
 
-**Mooncake 客户端拿到带 `ns:<nsid>` 的 `te_endpoint` 后，是否真的用它去 attach 对应的 namespace，还是固定用 nsid=1？**
+**Mooncake 客户端拿到带 `ns:<nsid>` 的 `te_endpoint` 后，是否真的用它去 attach 对应 namespace，还是固定用 nsid=1？**
 
 - 已知：`BuildTeEndpoint` 把 `ns:<nsid>` 拼进 endpoint（`ssd_register_client.cpp:33-39`）
-- 已知：SPDK `bdev_nvme` 完整支持多 ns（`bdev_nvme.c:1629 / 5477 / 9069`）
-- 已知：`nvmf_subsystem_add_ns` 支持 `-n/--nsid` 显式指定（`cli/nvmf.py:356`，范围 1~4294967294）
+- 已知：SPDK `bdev_nvme` 支持多 ns（`bdev_nvme.c:1629 / 5477 / 9069`）
+- 已知：`nvmf_subsystem_add_ns` 支持 `-n/--nsid`（`cli/nvmf.py:356`，1~4294967294）
 - **未知：客户端是否按 endpoint 里的 ns 去连**
 
-**⇒ 这一步不通过，后面的 8 块 / 11 块实验全部作废。成本 10 分钟，必须先做。**
+**⇒ 不通过，后面 8 块 / 11 块实验全部作废。**
 
-## 1. ⚠️ 隔离要求（用户 2026-12-01 11:55 明确：两个方案以后都要测，不得影响现有环境）
+## 1. 环境：**node2**（用户 2026-12-01 14:14 指定）
 
-**本单必须在完全独立的命名空间里跑，不得触碰任何一个现有对象。**
+**node2 当前状态**（引自 README §3）：无 bench/register 残留，客户端 md5 `bb4a07a3…`。
+
+**为什么选 node2 合适**：它是 reader/writer，本来不跑 target，起临时 target 不会与 node3 的 target A 争抢资源。
+
+## 2. ⚠️ 隔离要求（用户 11:55：两个方案以后都要测）
 
 | 对象 | 当前值 | 本单要求 |
 |---|---|---|
-| **target A（node3）** | PID 3329243，RAID0 UUID `2c5bf1f2…`，4457，nsid1 | **不得重启、不得加 ns、不得改配置** |
-| **master** | `plain_nof135p` 2509048/2509051，Keys=60000 | **不得停、不得改** |
-| **60k keys 数据** | 在 target B 上 | **不得覆盖** |
-| RAID0 盘组 | node3/node4 各 11 盘 | **不得拆、不得改 strip** |
-| 源码 | `be10be29` | **不得改任何一行** |
+| **target A（node3）** | PID 3329243，RAID0 `2c5bf1f2…`，4457，nsid1 | **不得触碰** |
+| **master** | `plain_nof135p` 2509048/2509051，Keys=60000 | **不得触碰** |
+| 60k keys 数据 | 在 target B 上 | **不得覆盖** |
+| RAID0 盘组 | node3/node4 各 11 盘 | **不得拆、不得改** |
+| 源码 `be10be29` | — | **一行不改** |
 
-**⇒ 本单一律用「临时进程 + 内存盘」，跑完全部清理，环境回到执行前状态。**
+**⇒ 全部用「临时进程 + 内存盘」，跑完清理，回到执行前状态。**
 
-## 2. 资源预检（**不过就停手**）
+## 3. 预检（**任一项不过就停手回执**）
 
-1. `cat /proc/meminfo | grep -i huge`，记 `HugePages_Free`
-   - **一个最小 `nvmf_tgt` 约需 512 MiB**（256 个 2 MiB 页）
-   - **`HugePages_Free < 400` ⇒ 停手回执**，不要抢占在建实验的页
-2. 端口占用：`ss -lntp | grep -E ":4459|:50057"`，被占则换（4460 / 50058）
-3. 确认 SPDK 的 `rpc.py` 可用（node3 上 target A 在用，路径应在 `/home/*/nof/spdk*/scripts/rpc.py`）
-
-## 3. 执行：两级验证，A 不过不做 B
-
-### A 段（最小验证：客户端是否依赖 nsid=1）
-
-**只挂一个 namespace，且 nsid 显式设为 2，不挂 nsid=1。**
+### 3.1 node2 上有没有 SPDK target 能力（**最关键**）
 
 ```bash
-# 1) 临时 target（独立 shm-id、独立端口，避开 target A）
-nvmf_tgt -i 2 -m 0x3 ...            # shm-id=2，核掩码另选，不与 3329243 重叠
-# 2) 造内存盘（不占物理盘），size 可先给 512 MiB
-rpc.py bdev_malloc_create -b M167 512
-# 3) 子系统与 listener
-rpc.py nvmf_create_transport -t URMA
-rpc.py nvmf_create_subsystem nqn.2026-12.test:nof167 -a -s NOF167
-rpc.py nvmf_subsystem_add_ns nqn.2026-12.test:nof167 M167 -n 2     # ← nsid=2，不挂 1
-rpc.py nvmf_subsystem_add_listener nqn.2026-12.test:nof167 -t URMA -a <node3_ip> -s 4459
+which nvmf_tgt 2>/dev/null
+find / -maxdepth 6 -name "nvmf_tgt" -type f 2>/dev/null | head -5
+find / -maxdepth 6 -name "rpc.py" -path "*spdk*" 2>/dev/null | head -5
 ```
 
-**然后起独立 master（独立 cluster_id，独立 etcd 前缀，oplog 关）：**
+**判据：**
+
+- **找到 `nvmf_tgt` 和 `rpc.py`** ⇒ 继续
+- **找不到** ⇒ **停手回执，写明「node2 未部署 SPDK target」**，不要擅自改去 node3（用户指定 node2，换机器需重新授权）
+
+### 3.2 资源
+
+```bash
+cat /proc/meminfo | grep -i huge        # HugePages_Free 需 ≥ 400（一个最小 tgt 约 512 MiB）
+nproc                                    # 用于选核掩码
+ss -lntp | grep -E ":4459|:50057"        # 被占则改用 4460 / 50058
+pgrep -af stress_cluster_bench           # 确认无 bench 残留
+```
+
+**HugePages_Free < 400 ⇒ 停手回执。**
+
+### 3.3 待填参数（先探测，再填进 §4 的命令）
+
+```bash
+ip -4 addr show | grep inet              # → 取 node2 的 IP，替换下文 <NODE2_IP>
+ls /dev/udmac* 2>/dev/null               # → 取 URMA 设备名，替换 <URMA_DEV>
+```
+
+## 4. A 段：只挂 nsid=2（完整可执行命令）
+
+**目的：验证客户端是否依赖 nsid=1。** 故意**只挂 nsid=2，不挂 nsid=1**。
+
+```bash
+# 0) 变量（按 §3.3 探测结果填）
+NODE2_IP=<NODE2_IP>
+URMA_DEV=<URMA_DEV>
+SPDKDIR=<nvmf_tgt 所在目录>
+RPC=$SPDKDIR/rpc.py
+SOCK=/var/tmp/spdk167.sock
+
+# 1) 起临时 target（独立 shm-id / 独立 RPC socket / 独立核掩码 / 独立端口）
+#    --shm-id=2      避免与其它 SPDK 进程共用共享内存
+#    -r $SOCK        独立 RPC socket，不用默认 /var/tmp/spdk.sock
+#    -m 0x30         绑核 4,5（先按 nproc 与现有进程确认这两个核空闲，再定）
+#    -s 512          512 MiB 大页
+$SPDKDIR/nvmf_tgt --shm-id=2 -r $SOCK -m 0x30 -s 512 &
+TGT_PID=$!
+sleep 5
+
+# 2) 确认 RPC 就绪
+$RPC -s $SOCK spdk_get_version
+
+# 3) 造内存盘（不占物理盘）
+$RPC -s $SOCK bdev_malloc_create -b M167a 512
+
+# 4) transport + subsystem + namespace（nsid 显式设为 2）
+$RPC -s $SOCK nvmf_create_transport -t URMA
+$RPC -s $SOCK nvmf_create_subsystem nqn.2026-12.test:nof167 -a -s NOF167 -c 4
+$RPC -s $SOCK nvmf_subsystem_add_ns nqn.2026-12.test:nof167 M167a -n 2
+$RPC -s $SOCK nvmf_subsystem_add_listener nqn.2026-12.test:nof167 -t URMA -a $NODE2_IP -s 4459
+
+# 5) 核验：确认这个子系统只有 nsid=2
+$RPC -s $SOCK nvmf_subsystem_get_subsystems
+$RPC -s $SOCK nvmf_subsystem_get_ns nqn.2026-12.test:nof167 2
+```
+
+**起独立 master（独立 cluster_id / 独立端口 / oplog 关）：**
 
 ```bash
 MC_STORE_PARTITION_SLOT_COUNT=1 \
-SPDK_URMA_DEV_NAME=udmac0d1e2 \
+SPDK_URMA_DEV_NAME=$URMA_DEV \
 SPDK_URMA_CAPSULE_TRANSPORT=urma \
-mooncake_master --rpc_port=50057 --cluster_id=nof167 --enable_oplog=false
+mooncake_master --rpc_port=50057 --cluster_id=nof167 --enable_oplog=false &
+MASTER_PID=$!
+sleep 5
 ```
 
-> **必须带全 `MC_STORE_PARTITION_SLOT_COUNT=1`**（NOF-094 教训：漏了会让 master 不持有 slot，所有读返回 `SLOT_NOT_OWNED`）。
+> **必须带 `MC_STORE_PARTITION_SLOT_COUNT=1`**。NOF-094 教训：漏了会让 master 不持有 slot，所有读返回 `SLOT_NOT_OWNED (ret=-1012)`，环境实际坏 13 小时。
 
-**注册并写入：**
+**注册 + 写入 + 读回：**
 
 ```bash
-nof_register nqn.2026-12.test:nof167 2 <node3_ip> 4459 URMA 127.0.0.1:50057 536870912
-# bench 以 plain 模式写 100 keys（4 MiB）到该 master
+# 注册 nsid=2 这一个段（512 MiB）
+nof_register nqn.2026-12.test:nof167 2 $NODE2_IP 4459 URMA 127.0.0.1:50057 536870912
+
+# 以 plain 模式写 100 keys（4 MiB），再读回校验
+#   bench 参数：--scenario=remote_memory --num_keys=100 --value_size=4MiB
+#               --batch_size=1 --num_threads=1 --warmup_keys=0
+#               --master_server_addr=127.0.0.1:50057 --verify=true
 ```
 
 **判据 A：**
 
 | 结果 | 结论 |
 |---|---|
-| **100 keys 写入成功、读回校验通过** | **客户端不依赖 nsid=1**，支持任意 nsid ⇒ 进 B 段 |
-| 连不上 / `SEGMENT_NOT_FOUND` / 写入失败 | 客户端固定找 nsid=1 ⇒ **A 段失败，停手回执，不要再做 B** |
+| **100 keys 写入成功、读回 verify 通过** | **客户端不依赖 nsid=1** ⇒ 进 B 段 |
+| 连不上 / `SEGMENT_NOT_FOUND` / 写入失败 | 客户端固定找 nsid=1 ⇒ **A 段失败，停手回执，不做 B** |
 
-### B 段（验证能否区分两个 ns）
-
-**A 通过后，在同一个临时 target 上加 nsid=1，两个 ns 各注册一个 PSegment：**
+## 5. B 段：加 nsid=1，看能否区分（**A 通过才做**）
 
 ```bash
-rpc.py bdev_malloc_create -b M167b 512
-rpc.py nvmf_subsystem_add_ns nqn.2026-12.test:nof167 M167b -n 1
-nof_register nqn.2026-12.test:nof167 1 <node3_ip> 4459 URMA 127.0.0.1:50057 536870912
-nof_register nqn.2026-12.test:nof167 2 <node3_ip> 4459 URMA 127.0.0.1:50057 536870912
+$RPC -s $SOCK bdev_malloc_create -b M167b 512
+$RPC -s $SOCK nvmf_subsystem_add_ns nqn.2026-12.test:nof167 M167b -n 1
+$RPC -s $SOCK nvmf_subsystem_get_subsystems      # 核验现在有 nsid 1 和 2
+
+nof_register nqn.2026-12.test:nof167 1 $NODE2_IP 4459 URMA 127.0.0.1:50057 536870912
+nof_register nqn.2026-12.test:nof167 2 $NODE2_IP 4459 URMA 127.0.0.1:50057 536870912
 ```
 
-写入 100 keys 后，**从 target 侧统计两个 namespace 各自的 IO 计数**（`nvme_urma` 的 trace，或 `bdev_malloc` 的 stats）：
+**再写 100 keys，然后统计两个 namespace 各自的 IO：**
+
+```bash
+# 方式一：bdev_malloc 的 stats
+$RPC -s $SOCK bdev_malloc_get_stats -b M167a      # 对应 nsid=2
+$RPC -s $SOCK bdev_malloc_get_stats -b M167b      # 对应 nsid=1
+```
+
+**判据 B：**
 
 | 结果 | 结论 |
 |---|---|
-| **两个 ns 都有 IO** | 客户端能区分 ⇒ **方案可行，可以进入 8 块 / 11 块实验** |
-| **只有 nsid=1 有 IO** | 客户端全部落到 nsid=1 ⇒ **需要改代码**（改 `openSegment` 的 endpoint 解析） |
+| **两个 bdev 的读计数都 > 0** | 客户端能区分 ⇒ **方案可行，可进入 8 块 / 11 块实验** |
+| **只有 M167b（nsid=1）有读计数** | 客户端全部落到 nsid=1 ⇒ **需要改代码**：`openSegment` 的 endpoint 解析未使用 `ns:` 字段 |
 
-## 4. 清理（**必做，跑完立刻执行**）
+## 6. 清理（**必做，跑完立刻执行**）
 
-1. 停临时 target（`-i 2` 那个进程）与临时 master（`--cluster_id=nof167`）
-2. **只删自己的前缀**：`/cvm/nof167/`、`/oplog/nof167/`（如果 oplog 关了就只删 `/cvm/`）
-3. **不得删** `/cvm/plain_nof135p/`、`/oplog/plain_nof135p/` 等现有前缀
-4. 确认 `HugePages_Free` 回到执行前水平
-5. 确认 target A（PID 3329243）与 master（2509048/2509051）**PID 未变**
+```bash
+# 1) 停临时进程
+kill $MASTER_PID $TGT_PID 2>/dev/null; sleep 3
+pgrep -af "nvmf_tgt.*spdk167" ; pgrep -af "cluster_id=nof167"   # 确认无残留
 
-## 5. 回执必答（第一行）
+# 2) 只删自己的 etcd 前缀（oplog 已关，通常只有 /cvm/）
+etcdctl del --prefix /cvm/nof167/
+etcdctl del --prefix /oplog/nof167/    # 若不存在会报 0 条，正常
 
-A 段通过还是不通过；B 段是否执行、两个 ns 的 IO 各多少；`HugePages_Free` 前后值；临时进程是否已清理；现有 target/master 的 PID 是否未变；有无失败。
+# 3) 确认现有对象未变
+cat /proc/meminfo | grep -i huge        # 应回到执行前水平
+ps -p 3329243 -o pid,lstart              # target A 未变（在 node3 上查）
+ps -p 2509048,2509051 -o pid,lstart      # master 未变（在 node4 上查）
+```
 
-**若 A 段通过、B 段显示只有 nsid=1 有 IO ⇒ 明确写「客户端需要改代码」，并给出你观察到的证据（哪个 ns 的计数、多少）。**
+## 7. 回执必答（第一行）
 
-## 6. 边界
+A 段通过还是不通过；B 段是否执行、两个 bdev 的读计数各多少；`HugePages_Free` 前后值；临时进程与 `/cvm/nof167/` 是否已清理；target A 与 master 的 PID 是否未变；**node2 上 `nvmf_tgt` 与 `rpc.py` 的路径**；有无失败。
 
-- **禁止重启 target A、禁止停 master `plain_nof135p`、禁止改 RAID0、禁止改源码。**
-- **禁止用 4457 端口和现有 NQN**（必须用 4459 / `nqn.2026-12.test:nof167`）。
+**若 A 通过但 B 只有 nsid=1 有计数 ⇒ 明确写「客户端需要改代码」，并附两个 bdev 的计数原值。**
+
+## 8. 边界
+
+- **禁止触碰** target A（PID 3329243）、master `plain_nof135p`（2509048/2509051）、RAID0、60k 数据、源码。
+- **禁止用 4457 端口和现有 NQN**；必须用 4459 与 `nqn.2026-12.test:nof167`。
 - **禁止删任何非 `nof167` 前缀的 etcd 键。**
-- 内存盘大小先给 512 MiB，**若 HugePages 紧张可降到 256 MiB**，但要在回执写明。
-- 只写 100 keys，不写 60k，避免污染与耗时。
+- **不得换机器**：用户指定 node2；若 node2 无 SPDK target，停手回执等指示。
+- 内存盘 512 MiB/个；HugePages 紧张可降到 256 MiB，但要在回执写明。
+- 只写 100 keys，不写 60k。
 - 产物 `run/nof167_*.txt`（≤3 个、每个 ≤1MB）。
-- 资源预检不过（HugePages < 400 或端口被占且无替代）⇒ **停手回执**，不要强占。
-
----
 
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
