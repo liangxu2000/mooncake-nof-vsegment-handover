@@ -7675,6 +7675,93 @@ grep -n "Failed to attach NoF controller" <bench 日志>
 - 若需要重启 bench 做步骤 1，允许，但**不得改任何 target 侧配置**。
 - 产物 `run/nof175_*.txt`（≤4 个、每个 ≤1MB）。
 
+---
+
+# NOF-176（**复现 228.61：RAID-2M 基准臂 + 环境回归验证** · 2026-12-01 20:11 派）
+
+## 0. 为什么派这单
+
+NOF-174 的 A 段（RAID + stripe=128 KiB）跑出 **P50 605.27µs**，比历史 228.61 慢 2.77 倍。**这个差距全部来自 stripe（2 MiB → 128 KiB，task 2→32），但也可能掺了环境劣化。**
+
+**用户 2026-12-01 20:09 要求：先复现 228.61，确认环境正常。**
+
+**⇒ 本单一举两得：**
+1. **验证当前环境能否复现 218–240µs 量级**（回归验证）
+2. **补齐第五阶段缺的 `RAID-2M` 基准臂**（stripe=2 MiB、task=2 的真实 RAID 表现）
+
+## 1. 复现目标配置（**对齐 NOF-143**）
+
+| 参数 | 值 | 依据 |
+|---|---|---|
+| `stripe_size` | **2 MiB**（`2097152`） | README §4.4 正式口径 |
+| `member_count` | **2** | 同上 |
+| `member_extent_size` | **256 GiB**（`274877906944`） | 同上 |
+| chunk | **128 KiB**（默认，不设 `MC_NOF_SUBMIT_CHUNK_BYTES`） | NOF-143 未改 |
+| key | 4 MiB | — |
+| keys | **60,000**（`--num_keys=30000`/段） | — |
+| 并发 | T1 / batch 1 | — |
+| warmup / qpairs | 128 / 4 | — |
+| verify | false，且 **`--strict_segment_placement=false`** | — |
+| **EID** | **客户端 bench E1 + target E0** | — |
+| diag | 关 | — |
+| 轮次 | **3 遍**（对齐 NOF-143），另加 3 遍共 6 遍更佳 | — |
+
+**参照值：**
+
+- NOF-143（2026-11-27）：vsegment **Avg 228.61 / P50 230.31**
+- NOF-172（2026-12-01）：同配置 A 臂 **Avg 225.80 / P50 218.48**
+
+## 2. ⚠️ 前置：必须先完成 NOF-175 的步骤 1
+
+**NOF-175 的步骤 1 需要在「11 ns 无 RAID0」现场做最小复现，而本单要把 target 改回 RAID0。**
+
+**⇒ 顺序：NOF-175 步骤 1 → 本单。** 不要反过来，也不要并行（会抢同一个 target）。
+
+**⇒ 若 NOF-175 已全部完成，直接做本单。**
+
+## 3. 执行步骤
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 停 master `vseg_nof174b`（0 keys）；tick 掉本单新 cluster 的前缀 | — |
+| 2 | **停两 target，加 `-R 256` 重启**（回到 RAID0），保留 `capsule=urma`、`dev=udmac0d1e2`、`SPDK_URMA_EID_INDEX=0` | 两端都要；RAID0 UUID 会变 |
+| 3 | 核验：`nvmf_get_subsystems` 应只有 **nsid 1**；`bdev_raid_get_bdevs` 11 盘 online | — |
+| 4 | **起 master（必须在 target 之后）**：`--cluster_id=vseg_nof176 --rpc_port=50056 --vsegment_member_count=2 --vsegment_stripe_size=2097152 --vsegment_member_extent_size=274877906944 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，oplog 关 | 必带 `MC_STORE_PARTITION_SLOT_COUNT=1` |
+| 5 | 核 `nof_segment_total_capacity_bytes` ≠ 0 | 为 0 ⇒ master 起早了，重来 |
+| 6 | `nof_register` 两 target 各 1 段（512 GiB） | — |
+| 7 | 写 **`--num_keys=30000`**，判完成**只看日志 `Processed 30000/30000`** | 不看 metrics |
+| 8 | 核 `master_key_count == 60000`，且 `evicted_key_count == 0` | 不是 60000 就重写；**evicted>0 必须标注**（NOF-172 的 A 臂就吃过这个亏） |
+| 9 | 读 **6 遍**（比 3 遍更能看清漂移） | 客户端 `SPDK_URMA_EID_INDEX=1` |
+| 10 | 逐遍记 Avg / P50 / P90 / P99 / Max / Min / failed | 与 NOF-174 的 A 段同口径，便于对比 |
+
+## 4. 判据
+
+**先核数据量**：`master_key_count == 60000` 且 `evicted == 0`，否则本单无效。
+
+| P50 结果 | 结论 |
+|---|---|
+| **215–240µs** | **环境正常，基线可复现**（与 230.31、218.48 同量级） |
+| **240–280µs** | 有劣化（+4%~+22%），需记录并查：外部用户、盘状态、etcd 压力 |
+| **> 280µs** | 环境明显劣化，**此前的 605µs 就不能全归因于 stripe** |
+| **< 215µs** | 环境变好，也是变化，要记录 |
+
+**⇒ 同时给出 spread；spread > 5% 时标出逐轮值，说明是漂移还是随机。**
+
+## 5. 回执必答（第一行）
+
+**`master_key_count` 与 `evicted_key_count`**；**6 遍的 Avg / P50 / P90 / P99（聚合）+ spread**；**P50 是否落在 215–240µs**；两 target 重启后 PID / md5 / **RAID0 UUID**；etcd dbSize 前后；有无失败。
+
+**另请明确回答：与 NOF-143（230.31）和 NOF-172（218.48）相比，本次是持平、偏高还是偏低，差多少。**
+
+## 6. 边界
+
+- **本单配置必须严格等于 NOF-143**：stripe 2 MiB、chunk 默认、member_count 2、60k、T1、warmup 128、qpairs 4。
+- **不得改 chunk**（不要设 `MC_NOF_SUBMIT_CHUNK_BYTES`），这是与 NOF-174 的 A 段最大的区别。
+- 只删本单 cluster 与 `vseg_nof174b` 的前缀，**不得碰 `vseg_nof174a`**（那是 NOF-174 的 A 段数据，可能还要复用）与 `plain_nof135p`。
+- 写前查 etcd dbSize，余量不足 1.5 GB 停手。
+- 不得改源码、不得改 `/etc/spdiag/spdiag.conf`。
+- 产物 `run/nof176_*.txt`（≤4 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
