@@ -7340,6 +7340,87 @@ ls -l run/ | grep -iE "nof172|read|arm"
 
 # NOF-174（**第五阶段主线：RAID 模式 vs 独立 SSD 模式** · 2026-12-01 19:35 派）
 
+> **【2026-12-01 20:06 裁决 · A 段成功但代价远超预期 · B 段卡在 22-controller attach】**
+>
+> ### 1. A 段结果（RAID 模式，stripe=128 KiB）
+>
+> | 项 | 值 |
+> |---|---|
+> | keys | **60,000** ✅，6 轮全部 `failed=0`，`evicted=0` |
+> | **P50（6 轮均值）** | **605.27µs** |
+> | Avg / P90 / P99 | 616.66 / 652.18 / 719.32 |
+> | 读 IO | 16.04 IO/key/target ⇒ **总 32，与设计一致** ✅ |
+> | node3 / node4 | 各 5,773,163 次读，**完全对称** ✅ |
+>
+> ### 2. ⚠️ 关键发现：stripe=128 KiB 让 RAID 臂慢了 2.8 倍
+>
+> **对照 NOF-172 的 RAID 臂（stripe=2 MiB，P50=218.48）⇒ 605.27 / 218.48 = 2.77×。**
+>
+> **⇒ 也就是说，把 stripe 从 2 MiB 降到 128 KiB（child 2→32、task 2→32）本身就要付 2.8 倍的代价。**
+>
+> **⇒ 这个代价比我预估的大得多。** 我当时写「prepare 会上升」，但历史 prepare 只有 10.5µs/key，翻 16 倍也只到 ~170µs，实际却增加了 ~387µs。**说明 task 变多的代价不只在 prepare，还有尚未定位的部分（submit / 排队 / QoS / 聚合完成）。**
+>
+> **⇒ 结果的实际含义：** 本轮 A 臂不是「RAID 模式的真实表现」，而是「RAID 模式被强行切成 32 task 后的表现」。**要回答「独立 SSD 能不能比现状更快」，必须补一臂 `RAID-2M`（stripe=2 MiB）作参照。**
+>
+> ### 3. A 段的 spread 17.35%，不可直接用于判据
+>
+> 逐轮 P50 = **560.64 / 589.72 / 584.88 / 579.60 / 665.66 / 651.13**
+>
+> **⇒ 前 4 轮稳定在 560–590，后 2 轮跳到 651–665（+15%），是**系统性漂移**而非随机波动。**
+> **⇒ spread 17.35% ≫ 5% ⇒ 本组数据只能看量级，不能用于 ±5% 判据。**
+> **⇒ 未查原因（可能：node4 外部用户、etcd/compaction、盘温或 GC）。补测时必须先确认环境干净。**
+>
+> ### 4. 偏差：写 IO 与读 IO 口径不一致（**待查**）
+>
+> 回执实测：写 `25.17 IO/key/target`、`bytes_written=184.3 GiB`，而应写 117.2 GiB（**1.573×**）；读却是 16.04/key/target（正好）。
+>
+> **⇒ 写的 IO 数偏多、字节数偏大，原因未查（diag 未开）。**
+> **⇒ 不推测，但记录在案：补测写数据时若 IO 数异常，先怀疑这里。**
+>
+> ### 5. B 段失败：22-controller attach 挂在 `ns:5`
+>
+> **环境搭建成** ✅：两端各 11 ns、22 次注册 0 失败、`/cvm/vseg_nof174b/segments` 键=22、容量 11,264 GiB。
+>
+> **客户端失败** ❌：
+>
+> ```text
+> nvme.c:834 Failed to attach nvme ctrlr: trtype=URMA adrfam=IPv4
+>   traddr=192.168.84.151 trsvcid=4457 subnqn=...urma-gpu-test, Operation not permitted
+> spdk_wrapper.cpp:638 Failed to attach NoF controller ... ns:5 rc=-19 ctrlr=0
+> CQ transport error -6 (No such device or address)
+> Attached to=1（仅 node3 成功）  Failed to attach=2  whole-pool registered=18（9×2）
+> ```
+>
+> **⇒ 注意：`rc=-19 (ENODEV)` 与 NOF-094 期记录的 `spdk_wrapper.cpp:638 Failed to attach NoF controller rc=-19` 是**同一个错误**。当时判为「与读性能无直接关系，暂不处理」，**现在它成了阻塞项。**
+>
+> **硬事实对比：**
+>
+> | | A 段 | B 段 |
+> |---|---|---|
+> | 每 target controller 数 | **1** | **11** |
+> | 总 controller 数 | 2 | **22** |
+> | target 侧每 controller `num_io_qpairs` | 56 | 56 |
+> | **估算总 qpair** | **112** | **1,232** |
+>
+> **⇒ 首要假设：客户端或 URMA 层的 qpair / jetty / endpoint 资源上限被突破。**（22 × 56 = 1232，而 A 段只有 112，差 11 倍。）
+> **⇒ 次假设：`hostnqn` 不一致**（回执指出 target 侧看到 `...daec15e4`，客户端报错行是 `...a56981bf`，两次运行可能不同 NQN，未验证）。
+>
+> ### 6. 三个待决策的答复
+>
+> | # | 问题 | 决定 |
+> |---|---|---|
+> | **1** | B 段失败怎么处置 | **深挖，不换方案。** 优先验证 qpair/jetty 上限：<br>① 查 SPDK 客户端是否有 controller / qpair 上限（`max_io_qpairs_per_ctrlr`、总 controller 数）<br>② 查 URMA 侧 jetty/JFC 资源上限（`SPDK_URMA_*_COUNT`、`num_jetty_per_ep`）<br>③ **最小复现：单 target 挂 11 ns，客户端一次性 attach 11 个 controller**，看是否在同一个 `ns:5` 挂——若单 target 也挂在第 5 个，说明与 target 数无关，是 controller 数量问题<br>④ 核对两端的 hostnqn 是否一致 |
+> | **2** | 环境是否回滚 | **暂不回滚。** 保持 11 ns 现场供深挖。但**停掉 master `vseg_nof174b`**（0 keys，白占资源） |
+> | **3** | etcd 是否 compact+defrag | **暂不做。** 2.4109 GB / 8 GiB，余量充足；defrag 会阻塞 etcd 有风险。**记录事实：`etcdctl del` 只写 tombstone，dbSize 不会立即下降**（回执实测 2.2951 → 2.3314，反升 36 MB），后续查空间余量时不要以 del 后的 dbSize 为准 |
+>
+> ### 7. 下一步（**顺序不能颠倒**）
+>
+> 1. **先解决 B 段 attach 失败**（NOF-175），否则独立 SSD 模式根本跑不起来
+> 2. 再补 **`RAID-2M` 臂**（stripe=2 MiB）作真实基线 → 只有它能回答「独立 SSD 是否比现状更快」
+> 3. 最后重测 `RAID-128K` 与 `独立-128K`，且必须先把 spread 压到 5% 以内
+>
+> **⇒ 在 B 段跑通之前，第五阶段的主结论无法给出。**
+
 ## 0. 为什么派这单
 
 第五阶段的核心问题：**去掉 RAID0 层、让 Mooncake 直接调度 22 块盘，端到端到底更快还是更慢。**
