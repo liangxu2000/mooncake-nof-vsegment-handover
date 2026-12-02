@@ -10169,6 +10169,96 @@ export SPDK_URMA_EID_INDEX=1
 - 若编译报错（如 `__builtin_ia32_pause` 不可用、`std::getenv` 找不到），**贴完整错误后停手**，不要自己改补丁。
 - 产物 `run/nof192_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-193（**重建环境 + A 组基线校验** · 2026-12-02 16:38 派）
+
+## 0. 前置说明
+
+**NOF-192 已完成三件事：**
+
+| 项 | 结果 |
+|---|---|
+| 旧 bench 备份 | ✅ `.nof192bak`，md5 `bb4a07a3…` |
+| 补丁应用 | ✅ `+40/−2`，落点行号已核 |
+| 重编 | ✅ RC=0、0 error、2m51s，新 bench md5 **`841978a6…`**，`strings` 命中 `MC_NOF_WAIT_SPIN_ROUNDS` |
+
+**⇒ 但环境在 **14:16:46** 被外部停掉（master 优雅退出 + node4 target 消失），A 组未能执行。**
+
+**⇒ 本单：重建环境 + 只跑 A 组基线。**
+
+## 1. 补丁换行问题已从源头解决
+
+**⇒ 仓库已加 `.gitattributes`：**
+
+```
+*.diff -text
+*.patch -text
+```
+
+**⇒ 以后 `git pull` 下来的补丁就是 LF，`git apply` 可直接用，不再需要 `tr -d '\r'`。**
+
+**⇒ 你这次已经应用过补丁（源码处于 `M` 状态），不用重做。**
+
+**⇒ 若将来要重新应用，先 `git checkout -- .` 再 `git apply`；万一还报 CRLF，用 `--ignore-whitespace`（你已验证可行）。**
+
+## 2. 重建环境（**本单明确授权**）
+
+**⇒ 授权范围：可以重启 node4 target、起 master、注册、重写数据。这是 NOF-192 因环境缺失而阻塞的必要动作。**
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | **node4 target 以 `-Z` 重启**（Null0 1 TiB） | `-Z` 不能带 `-d` 或 `-R` |
+| 2 | **`sleep 70`**，失败每 30s 重试最多 3 次 | 实测窗口 26–65s |
+| 3 | 核验：`nvmf_get_subsystems` 只有 nsid 1，bdev 名 `Null0` | — |
+| 4 | **起 master（必须在 target 之后）**：`--cluster_id=plain_nof193 --rpc_port=50056 --enable_ha=false --enable_oplog=false` | **不带 vsegment 参数** |
+| 5 | 核 `nof_segment_total_capacity_bytes` ≠ 0 | 为 0 ⇒ master 起早了 |
+| 6 | `nof_register` 两 target 各 1 段（各 512 GiB） | node3 target 仍存活，直接注册 |
+| 7 | 写 **`--num_keys=5000`**（plain 按段计 ⇒ 2 段 = **10,000 keys**） | — |
+| 8 | 核 `master_key_count == 10000` 且 `evicted == 0` | 不符就重写 |
+
+**⇒ node3 target（pid 649795）仍在，不用动。**
+
+## 3. A 组基线校验（**只跑这一组**）
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+export MC_NOF_WAIT_SPIN_ROUNDS=0        # ★ 关闭自旋
+```
+
+**⇒ 读 1 遍（10000 keys + warmup 128），T1/batch1、qpairs 4、verify false。**
+
+**⇒ 记录：bench P50 / Avg、`read_us` mean+p50、`completion_wait_us` mean、`nof_submit_us`、`breakdown` 行数。**
+
+## 4. 判据（**决定要不要继续 B/C**）
+
+| A 组 `read_us` | 结论 | 动作 |
+|---|---|---|
+| **68–72** | **基线对齐**（旧 bench 是 70.13） | **立刻继续跑 B 组（不设 `MC_NOF_WAIT_SPIN_ROUNDS`）** |
+| < 65 | 新 bench 比旧版快，可能与补丁有关 | **停手回报**，附三组字段 |
+| > 75 | 新 bench 比旧版慢 | **停手回报** |
+
+**⇒ 若 A 组对齐，B 组跑完直接给 `read_us` 与 `completion_wait_us` 的对比，不必再问。**
+
+**⇒ B 组若 `read_us ≤ 60`，继续跑 C 组（`=8000`）。**
+
+## 5. 回执必答（第一行）
+
+**环境重建结果**（target/master/注册/keys）；**A 组 `read_us` 与 `completion_wait_us`**；**A 组是否落在 68–72**；**若已跑 B/C，给三组对比表**；有无失败。
+
+## 6. 边界
+
+- **可以重启 node4 target、可以起 master、可以重写数据**（本单授权）。
+- **不改源码**（补丁已应用，别动）；**不重新编译**。
+- 若 attach 失败（`err=-5`）⇒ 停手等 ≥25 分钟。
+- 旧 bench 备份 `.nof192bak` **不要删**。
+- 环境保持 null bdev，不换回 RAID0。
+- 产物 `run/nof193_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
