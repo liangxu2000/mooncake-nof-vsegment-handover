@@ -9597,6 +9597,67 @@ export SPDK_URMA_EID_INDEX=1
 - 原始日志放 `/tmp`，归档只留统计与 3 行样本（≤1MB/件）。
 - 产物 `run/nof187_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-188（**rate=0.1 连跑 3 遍，确认 167.50 可复现** · 2026-12-02 13:04 派）
+
+## 0. 目的
+
+**NOF-187 的 S1（`MC_HIFREQ_LOG_SAMPLE_RATE=0.1`）单遍拿到 bench P50 **167.50**、`read_us` **70.13**、957 个样本。**
+
+**⇒ 但只有一遍，不足以定基线。**
+
+**⇒ 本单连跑 3 遍，确认这个值可复现。**
+
+## 1. 配置（**与 S1 完全一致**）
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+# 不设：SPDK_URMA_TRACE / MC_NOF_SLOW_TRACE_THRESHOLD_US / SPDK_URMA_STAGE_TRACE_US
+```
+
+**⇒ 环境完全不动：** target null bdev、master `plain_nof183`（10000 keys）、数据不重写。
+
+**⇒ 读参数：T1 / batch 1、warmup 128、qpairs 4、verify false。**
+
+**⇒ 连跑 3 遍，遍间 `sleep 5`，每遍独立进程。**
+
+## 2. 每遍要记
+
+| 指标 | 值 |
+|---|---|
+| **bench P50 / Avg / P90 / P99** | 主指标 |
+| `read_us` mean / p50 | — |
+| `completion_wait_us` mean | **优化目标** |
+| `nof_submit_us` / `nof_prepare_us` / `read_unattributed_us` mean | — |
+| `get_into_breakdown` 行数 | 验证采样率生效（应约 957） |
+
+## 3. 判据
+
+| 结果 | 结论 |
+|---|---|
+| **3 遍 P50 都在 165–170** | **基线可定：167.5±2.5**，`read_us` ≈70 |
+| 3 遍在 160–175 但分散 | 记录 spread，基线取中位 |
+| **某遍 > 180** | 说明单遍不稳定，标出该遍并给原因（若有离群） |
+
+**⇒ 同时给 `completion_wait_us` 三遍的 mean，确认 56.6 这个值稳不稳。**
+
+## 4. 回执必答（第一行）
+
+**三遍 bench P50**；**是否落在 165–170**；**`read_us` 与 `completion_wait_us` 三遍的 mean**；breakdown 行数是否都约 957；有无失败。
+
+## 5. 边界
+
+- **不重启 target、不重启 master、不重写数据。**
+- 只改客户端诊断变量（与 S1 一致），其余不动。
+- **若 attach 失败（`err=-5`）⇒ 停手，等 ≥25 分钟**。
+- 环境保持 null bdev。
+- 产物 `run/nof188_*.txt`（≤2 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
