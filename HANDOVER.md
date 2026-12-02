@@ -9364,6 +9364,84 @@ NOF-183 测出 `read_us` = **96.11**，而历史同条件（NOF-163，4M·E1，n
 - 环境保持 null bdev，**不换回 RAID0**。
 - 产物 `run/nof185_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-186（**C5：全关所有诊断，拿真正干净的基线** · 2026-12-02 12:52 派）
+
+## 0. 为什么做 C5
+
+**NOF-185 的 C1 已经把 `SPDK_URMA_TRACE` 和 `MC_STORE_TRANSFER_DIAG` 都关掉，但日志仍有 **41.97 MB**：**
+
+| 日志类型 | 行数 | 来源 |
+|---|---|---|
+| `get_into_breakdown` | 10128 | 仍在输出（`phase_sampled[0]`） |
+| `URMA_SLOW_IO` | 10122 | **`SPDK_URMA_STAGE_TRACE_US=20`** |
+| `nof_slow_task` | 10128 | **`MC_NOF_SLOW_TRACE_THRESHOLD_US=1`** |
+
+**⇒ 还有两个阈值在放日志（IO 本身 38µs，全超 20µs 的阈值）。**
+
+**⇒ C5 把它们也关掉，看真实基线还能降多少。**
+
+## 1. 授权
+
+**⇒ 本单明确授权：可以关掉 `MC_NOF_SLOW_TRACE_THRESHOLD_US` 与 `SPDK_URMA_STAGE_TRACE_US`（都不设）。**
+**⇒ 这覆盖 NOF-185 §6 的「其余全不动」限制。**
+
+## 2. 配置（**只有四个诊断变量全不设**）
+
+```bash
+# 全部不设（unset）：
+#   SPDK_URMA_TRACE
+#   MC_STORE_TRANSFER_DIAG
+#   MC_NOF_SLOW_TRACE_THRESHOLD_US      ← 本单新关
+#   SPDK_URMA_STAGE_TRACE_US            ← 本单新关
+
+# 保持不变：
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+```
+
+**⇒ 读参数：T1 / batch 1、warmup 128、qpairs 4、verify false、10000 keys。**
+
+## 3. 环境
+
+**⇒ 完全不动：** target 仍 null bdev（PID 58693 / 649795）、master `plain_nof183`（10000 keys）、数据不重写。
+
+**⇒ 读 1 遍。**
+
+## 4. 要记
+
+| 指标 | 值 |
+|---|---|
+| **bench P50 / Avg / P90 / P99** | 主指标 |
+| **日志文件大小** | 关键：应该远小于 41.97 MB |
+| `breakdown` / `URMA_SLOW_IO` / `nof_slow_task` 行数 | 验证是否真的关掉了 |
+
+**⇒ 若日志仍有几万行，说明还有别的开关在放，要写明剩什么。**
+
+## 5. 判据
+
+| 结果 | 结论 |
+|---|---|
+| **C5 P50 < 182.00（C1 的值）** | **还有测量开销**，差多少就是那两个阈值的成本 |
+| **C5 P50 ≈ 182.00（±3µs）** | **C1 已是真实基线**，34µs 残差是真实客户端成本 |
+| C5 P50 > 182 | 说明本次读偏慢，看日志确认开关是否真关掉了 |
+
+**⇒ 同时给 C4（207.87）/ C1（182.00）/ C5 三点，画出「诊断开得越多越慢」的关系。**
+
+## 6. 回执必答（第一行）
+
+**C5 的 bench P50 / Avg**；**日志大小与三类行数**（验证开关是否生效）；**C5 与 C1 差多少**；**四组（C1/C5/C4 + 之前的）P50 对比表**；有无失败。
+
+## 7. 边界
+
+- **不重启 target、不重启 master、不重写数据。**
+- 只改客户端诊断变量，其余不动。
+- **若 attach 失败（`err=-5` / `alloc probe qpair failed`）⇒ 立刻停手，等 ≥25 分钟再试**，不要连续重试。
+- 环境保持 null bdev，不换回 RAID0。
+- 产物 `run/nof186_*.txt`（≤2 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
