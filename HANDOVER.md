@@ -9932,6 +9932,126 @@ git -c http.proxy= -c https.proxy= push origin HEAD:main
 - 若源码树里有未提交改动，**不要 checkout 或 stash**，原样复制即可。
 - 产物放 `_src_snapshot/`，**该目录是临时快照，开发侧读完会删**，不要往里加别的东西。
 
+---
+
+# NOF-191（**导出 target 侧 SPDK 的 3 个本地补丁 diff，供开发侧本地复现** · 2026-12-02 13:31 派）
+
+## 0. 要解决什么
+
+**开发侧已同步：**
+- **Mooncake `aadab95`**（`github.com/wangyuqi0429/Mooncake`）✅
+- **SPDK 客户端 `e12b7cb`**（`yyyuanhao426-hash/spdk`）✅
+
+**⇒ 但 **target 侧 SPDK 有 3 个本地改动**，开发侧本地没有，无法完全复现：**
+
+| 文件 | 改动 |
+|---|---|
+| `lib/nvme/nvme_pcie_common.c` | ? |
+| `lib/nvmf/urma.c` | ? |
+| `module/bdev/nvme/bdev_nvme.c` | ? |
+| **合计** | **+285 / −1** |
+
+**⇒ 本单只做一件事：把这 3 个文件的 diff 完整导出（不是源码，是补丁文本），开发侧本地 `git apply`。**
+
+## 1. 要确认的事实（**先做**）
+
+**NOF-190 报的是：**
+
+```
+node3 build/spdk-e12b7cb-src：git 仓库
+  HEAD bd5ee124d5c293d9f4159fd1f73658546bc75474  branch HEAD
+  remote = /home/yin/nof/spdk（本地路径）
+  status 6 条：M lib/nvme/nvme_pcie_common.c / M lib/nvmf/urma.c / M module/bdev/nvme/bdev_nvme.c
+             + 3 个 .nof0xxorig 备份文件（未跟踪）
+  diff --stat：3 files changed, 285 insertions(+), 1 deletion(-)
+```
+
+**⇒ 但 `HEAD` 是 `bd5ee124`，而目录名叫 `spdk-e12b7cb-src` —— 两者不一致，必须先搞清：**
+
+```bash
+cd <node3 的 SPDK 树>
+
+# 1) HEAD 与最近提交
+git rev-parse HEAD
+git log --oneline -5
+
+# 2) bd5ee124 与 e12b7cb 的关系
+git merge-base --is-ancestor e12b7cb213a9c1a2a22b99ab4732c8c11f95032c HEAD && echo "e12b7cb 是祖先"
+git rev-list --count e12b7cb213a9c1a2a22b99ab4732c8c11f95032c..HEAD 2>/dev/null
+
+# 3) bd5ee124 本身是什么
+git log -1 --format="%H %ci %s" bd5ee124d5c293d9f4159fd1f73658546bc75474
+```
+
+**判据：**
+
+| 情况 | 说明 | 后续 |
+|---|---|---|
+| **e12b7cb 是 HEAD 的祖先，且上面有 N 个 commit** | 那 3 个改动可能已 commit | **要那些 commit 的 patch**，不是 diff |
+| **HEAD 就是 e12b7cb 的子孙，但 status 显示 M** | 改动**未提交** | **导 `git diff`** |
+| **HEAD 与 e12b7cb 无祖先关系** | 是另一条分支 | **回报，先别导** |
+
+## 2. 导出内容（**三种都要，一份不落**）
+
+### 2.1 未提交改动的 diff
+
+```bash
+git diff --no-color > /tmp/spdk_target_worktree.diff
+git diff --no-color --stat
+wc -l /tmp/spdk_target_worktree.diff
+```
+
+### 2.2 若是 commit：导出 patch
+
+```bash
+# 若 e12b7cb 是祖先
+git format-patch --no-color e12b7cb213a9c1a2a22b99ab4732c8c11f95032c..HEAD -o /tmp/spdk_patches/
+ls -l /tmp/spdk_patches/
+```
+
+### 2.3 三个文件的完整内容（**兜底，diff 打不上时用**）
+
+```bash
+for f in lib/nvme/nvme_pcie_common.c lib/nvmf/urma.c module/bdev/nvme/bdev_nvme.c; do
+    mkdir -p /tmp/spdk_files/$(dirname $f)
+    cp $f /tmp/spdk_files/$f
+done
+```
+
+**⇒ 但用户明确**不许搬运源码**。**
+
+**⇒ 所以 2.3 **只有在 2.1 和 2.2 都拿不到可用 diff 时才做**，并且必须单独说明原因。**
+
+**⇒ 优先只交 diff / patch。**
+
+## 3. 交付方式
+
+**⇒ diff / patch 文本放 `run/nof191_spdk_target.diff`（或 `.patch`），提交并 push。**
+
+**⇒ 同时写一份 `run/nof191_note.txt`：**
+
+| 项 | 值 |
+|---|---|
+| node3 SPDK 绝对路径 | |
+| HEAD hash + branch | |
+| 与 e12b7cb 的关系（祖先/无关系） | |
+| 未提交改动文件数 | |
+| diff 行数 | |
+| 是否含 commit（几个） | |
+| 那 3 个 `.nof0xxorig` 备份文件是什么（内容摘要，不复制） | |
+| 开发侧应用方式建议（`git apply` 还是 `git am`） | |
+
+## 4. 回执必答（第一行）
+
+**HEAD 与 e12b7cb 的关系**；**3 个改动是未提交还是已 commit**；**diff / patch 文件路径与行数**；**开发侧该用 `git apply` 还是 `git am`**。
+
+## 5. 边界
+
+- **不复制源码文件**（除非 §2.3 兜底且说明原因）。
+- **不改、不 checkout、不 stash** 测试机上的任何源码。
+- 只读 + 导出 diff。
+- 产物 `run/nof191_*.{diff,patch,txt}`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
