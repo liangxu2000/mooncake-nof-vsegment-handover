@@ -9151,6 +9151,75 @@ export SPDK_URMA_EID_INDEX=1             # 客户端 E1，target 保持 E0
 - 若 `roundtrip` 在 SPDK trace 里取不到（`opcode=2` 过滤不对），**如实回报并给出 trace 里的实际字段**，不要猜。
 - 产物 `run/nof183_*.txt`（≤4 个、每个 ≤1MB）。
 
+---
+
+# NOF-184（**连读 3 遍，看 read_us 是否收敛到 74µs** · 2026-12-02 12:32 派）
+
+## 0. 目的
+
+NOF-183 测出 `read_us` = **96.11**，而历史同条件（NOF-163，4M·E1，null bdev）是 **74.5**，高 29%。
+
+**⇒ 但 `roundtrip`（39.30 vs 38.72）和 `query_us`（90.96 vs 88.5）都已对齐，差额全在 `read_us` 内部。**
+
+**⇒ 最大嫌疑：本单是**第一遍**（冷态），历史那组是矩阵里的**第 2 遍**（已热身）。**
+**⇒ 佐证：首行样本 `completion_wait[291]`、`nof_submit[63]` 远高于均值。**
+
+**⇒ 本单只做一件事：连读 3 遍，看是否逐步收敛。**
+
+## 1. 环境（**完全不动**）
+
+| 项 | 保持现状 |
+|---|---|
+| target | 两 target 仍 null bdev（PID 58693 / 649795） |
+| master | `plain_nof183`（10000 keys、evicted=0） |
+| 数据 | **不重写**，直接读 |
+| 客户端参数 | 与 NOF-183 完全一致：`MC_STORE_TRANSFER_DIAG=1`、`SPDK_URMA_TRACE=1`、`SPDK_URMA_STAGE_TRACE_US=20`、`MC_NOF_SUBMIT_CHUNK_BYTES=4194304`、`SPDK_URMA_EID_INDEX=1` |
+| 读参数 | T1 / batch 1、warmup 128、qpairs 4、verify false |
+
+## 2. 执行
+
+**连读 3 遍，每遍之间 `sleep 5`（区别于 NOF-183 的冷启动）。**
+
+**⇒ 每遍单独起 bench 进程（不要一个进程读 3 次），模拟"独立一遍"。**
+
+**⇒ 但**不要重启 target 或 master** —— 只重启客户端。**
+
+## 3. 每遍要记
+
+| 指标 | mean | p50 | min | max |
+|---|---|---|---|---|
+| `read_us` | | | | |
+| **`completion_wait_us`** | | | | |
+| `nof_submit_us` | | | | |
+| `nof_prepare_us` | | | | |
+| `read_unattributed_us` | | | | |
+| **`roundtrip`（opcode=2）** | | | | |
+| `query_us` | | | | |
+
+**⇒ 同时给每遍的 `completion_wait − roundtrip`，这是残差主体。**
+
+## 4. 判据
+
+| 结果 | 结论 |
+|---|---|
+| **第 2/3 遍 `read_us` 降到 74–80** | **冷态解释成立** ⇒ 残差结构按稳态重算 |
+| 三遍都在 90+ | 环境与历史确有差异，需另查 |
+| 第 1 遍也降到 74 | 说明 NOF-183 那次才是偶发（首遍 96 是异常） |
+
+**⇒ 无论哪种结果，都要给出「第 1/2/3 遍」的完整对比表。**
+
+## 5. 回执必答（第一行）
+
+**三遍的 `read_us` mean/p50**；**三遍的 `completion_wait − roundtrip`**；**是否收敛及收敛到多少**；有无失败。
+
+## 6. 边界
+
+- **不重启 target、不重启 master、不重写数据、不改任何参数。**
+- 每遍独立起 bench 进程。
+- 原始日志较大（每遍 10000 行 breakdown），**放 `/tmp`**，归档只留统计与 3 行样本。
+- 环境保持 null bdev，**不换回 RAID0**。
+- 产物 `run/nof184_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
