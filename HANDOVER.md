@@ -9442,6 +9442,94 @@ export SPDK_URMA_EID_INDEX=1
 - 环境保持 null bdev，不换回 RAID0。
 - 产物 `run/nof186_*.txt`（≤2 个、每个 ≤1MB）。
 
+---
+
+# NOF-187（**降采样拿真实 phase 四段：0.1 与 0.01 两档** · 2026-12-02 12:57 派）
+
+## 0. 要解决的死结
+
+**现在的困境：**
+
+| 口径 | 能拿到分段吗 | 数据失真 |
+|---|---|---|
+| **C1（diag 关）** | ❌ phase 四段全 0 | 无（P50 182.00） |
+| **C4（diag 全开）** | ✅ 有分段 | **+22µs（P50 207.87）** |
+
+**⇒ 开 diag 才能拆，但全量写日志会把读数抬高 22µs。**
+
+**⇒ 解法：把 `MC_HIFREQ_LOG_SAMPLE_RATE` 从默认 1.0 降下来，只记一部分 key。**
+
+**⇒ 代码已确认该参数存在（`ParseHiFreqLogSampleRate`，默认 1.0），但**从未试过低于 1.0**。**
+
+## 1. 两档采样（各读 1 遍）
+
+| 组 | `MC_HIFREQ_LOG_SAMPLE_RATE` | 预期日志 | 预期样本数 |
+|---|---|---|---|
+| **S1** | **0.1** | 约 4.7 MB | 约 1000 |
+| **S2** | **0.01** | 约 0.47 MB | 约 100 |
+
+**⇒ 先 S1 后 S2。** 若 S1 的 P50 已回到 182，S2 可跳过（仍建议跑，看是否更低）。
+
+## 2. 配置
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=<0.1 或 0.01>     # ← 本单的关键变量
+# 其余与 C1 一致（不设 SPDK_URMA_TRACE / MC_NOF_SLOW_TRACE_THRESHOLD_US / SPDK_URMA_STAGE_TRACE_US）
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+```
+
+**⇒ 明确授权：本单不设 `SPDK_URMA_TRACE`、`MC_NOF_SLOW_TRACE_THRESHOLD_US`、`SPDK_URMA_STAGE_TRACE_US`（与 NOF-186 同级授权）。**
+
+**⇒ 环境完全不动：** target 仍 null bdev、master `plain_nof183`（10000 keys）、数据不重写。
+
+**⇒ 读参数：T1 / batch 1、warmup 128、qpairs 4、verify false、10000 keys。**
+
+## 3. 每档要记
+
+| 指标 | 说明 |
+|---|---|
+| **bench P50 / Avg** | **判断失真是否消失的唯一依据** |
+| **日志大小** | 验证采样生效 |
+| **`get_into_breakdown` 行数** | **实际样本数**（若只有 10 行，p50 不可信） |
+| `read_us` mean / p50 | 分段基础 |
+| `nof_submit_us` / `nof_prepare_us` / `completion_wait_us` / `read_unattributed_us` 的 mean / p50 | **本单核心产出** |
+
+## 4. 判据
+
+**先看失真是否消失：**
+
+| bench P50 | 结论 |
+|---|---|
+| **≤ 185** | **采样成功，失真消除** ⇒ phase 四段可信，可据此定位优化点 |
+| 185–200 | 部分失真，记录并看 S2 是否更低 |
+| **> 200** | 采样未生效（或开销不在日志写入）⇒ **停手回报**，附日志行数证明 |
+
+**再看样本量是否够：**
+
+| `breakdown` 行数 | 处置 |
+|---|---|
+| ≥ 100 | 可算 mean/p50 |
+| 50–100 | 可算 mean，p50 仅参考 |
+| **< 50** | **样本不足，如实标注**，不要给 p50 |
+
+## 5. 回执必答（第一行）
+
+**S1 / S2 的 bench P50**；**两档的日志大小与 breakdown 行数**（证明采样生效）；**phase 四段各自 mean**；**失真是否消除**；有无失败。
+
+**⇒ 最后给出这句判断：采样后 `read_us` 的四段构成是什么比例，哪一段最值得优化。**
+
+## 6. 边界
+
+- **不重启 target、不重启 master、不重写数据。**
+- 只改客户端三个诊断变量（diag 开、采样率降、其余阈值关），**其余全不动**。
+- **若 attach 失败（`err=-5`）⇒ 停手，等 ≥25 分钟**，不连续重试。
+- 环境保持 null bdev，不换回 RAID0。
+- 原始日志放 `/tmp`，归档只留统计与 3 行样本（≤1MB/件）。
+- 产物 `run/nof187_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
