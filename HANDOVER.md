@@ -9750,11 +9750,26 @@ initiator_submit_tick 在 nof_submit 之内还是之外？
 ```bash
 # bench 二进制的 md5
 md5sum <bench 路径>
-# 源码树里 real_client.cpp 是否含 phase_sampled
-grep -c "phase_sampled" <源码>/mooncake-store/src/real_client.cpp
+# Mooncake 源码里是否含 phase_sampled
+grep -c "phase_sampled" <Mooncake 源码>/mooncake-store/src/real_client.cpp
+# SPDK 源码里是否含 URMA_SLOW_IO（trace 打点）
+grep -rc "URMA_SLOW_IO" <SPDK 源码>/lib/nvme/nvme_urma.c
+# bench 二进制里是否静态链进了这段 trace
+strings <bench 路径> | grep -c "URMA_SLOW_IO"
 ```
 
-**⇒ `grep` 计数 > 0 才说明这份源码是对的。**
+**⇒ 三项都要 > 0，才说明两份源码都与 bench 匹配。**
+
+## 2.1 两边的分工（**不要搞混**）
+
+| 字段 / 问题 | 查哪边 |
+|---|---|
+| `phase_sampled` / `nof_submit_us` / `nof_prepare_us` / `completion_wait_us` / `read_unattributed_us` | **Mooncake** `mooncake-store/src/real_client.cpp` |
+| **`roundtrip_us` / `initiator_submit_tick` / `initiator_complete_tick`** | **SPDK** `lib/nvme/nvme_urma.c`（`URMA_SLOW_IO` 那行） |
+| Q2（submit 后到 poll） / Q3（poll 实现） | **Mooncake** `spdk_wrapper.cpp` / `client_service.cpp` |
+| Q4（unattributed 的减法） | **Mooncake** `real_client.cpp` |
+
+**⇒ Q1 必须**两边对着看**：Mooncake 的 `completion_wait_us` 起点 vs SPDK 的 `initiator_submit_tick` 位置。**
 
 ## 3. 回执必答（第一行）
 
