@@ -8968,6 +8968,133 @@ grep -c "get_into_breakdown" /tmp/probe.log
 - 若 `MC_STORE_TRANSFER_DIAG=1` 不产生 breakdown 日志，**停手回报**，不要自己改代码加打点。
 - 产物 `run/nof182_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-183（**换 null bdev，同时开两套 trace，把 35.78µs 残差拆清** · 2026-12-02 12:08 派）
+
+## 0. 为什么换 null bdev
+
+**NOF-182 在真实盘（RAID0）下拿到 `read_us` mean 260.43，而历史基线是 **74.5**（null bdev）。**
+
+**⇒ 盘的因素把 `read_us` 抬高 3.5 倍，无法与历史对齐。**
+
+**⇒ 残差研究的是**客户端侧**处理（`read_us − roundtrip`），与盘无关，用 null bdev 反而信号更干净。**
+
+**⇒ 本单换 null bdev，复现 74.5 / 38.72 这组条件。**
+
+## 1. 已知的坑（NOF-182 踩过）
+
+| # | 坑 | 应对 |
+|---|---|---|
+| **1** | **老三段式（`offload_rpc_us` / `transfer_data_us` / `release_buffer_us`）在 `nof_remote` 路径**全为 0** | **不要再用这三个字段**，`read_overhead_us ≡ read_us`，无信息量 |
+| **2** | 真正有用的是 **phase 打点四段** | 用 `nof_submit_us` / `nof_prepare_us` / `completion_wait_us` / `read_unattributed_us` |
+| **3** | **plain 模式下 `--num_keys` 也按段计** | 2 段 ⇒ 给 5000 得 10000 keys |
+| **4** | `MC_STORE_TRANSFER_DIAG=1` 是有效开关 | 每 key 一行 `get_into_breakdown` |
+
+**⇒ phase 四段的闭合已验证：`2.72 + 2.97 + 245.86 + 8.88 = 260.43 = read_us`（精确相等）。**
+
+## 2. 环境搭建
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 停 master（`plain_nof182`）与两 target | — |
+| 2 | **两 target 都以 `-Z` 重启**（null bdev 模式） | **`-Z` 不能带 `-d` 或 `-R`**；默认创建 **1 TiB Null0**，够放 10,000 × 4 MiB |
+| 3 | **`sleep 70`**，失败每 30s 重试最多 3 次 | NOF-178/179 实测窗口 26–65s |
+| 4 | 核验：两端 `nvmf_get_subsystems` 只有 **nsid 1**，bdev 名 `Null0` | — |
+| 5 | **起 master（必须在 target 之后）**：`--cluster_id=plain_nof183 --rpc_port=50056 --enable_ha=false --enable_oplog=false` | **不带任何 vsegment 参数**（这是 plain 模式） |
+| 6 | 核 `nof_segment_total_capacity_bytes` ≠ 0 | 为 0 ⇒ master 起早了 |
+| 7 | `nof_register` 两 target 各 1 段（各 512 GiB） | — |
+
+## 3. 写数据
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | 写 **`--num_keys=5000`**（plain 按段计 ⇒ 2 段 = **10,000 keys**） | 目标 `master_key_count == 10000` |
+| 2 | `MC_NOF_SUBMIT_CHUNK_BYTES=4194304`（4 MiB）、`--value_size=4194304` | **一个 key 一个 IO** |
+| 3 | 判完成**只看日志 `Processed N/N`** | 不看 metrics |
+| 4 | 核 `master_key_count == 10000` 且 `evicted == 0` | 不符就调整 |
+
+## 4. 读一遍，**同时开两套 trace**（关键）
+
+**客户端环境变量（全套照抄）：**
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1          # breakdown 日志（get_into_breakdown）
+export MC_NOF_SLOW_TRACE_THRESHOLD_US=1
+export SPDK_URMA_TRACE=1                 # SPDK 侧 trace（给 roundtrip）
+export SPDK_URMA_STAGE_TRACE_US=20       # 只记超过 20µs 的段，控量
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1             # 客户端 E1，target 保持 E0
+```
+
+**读参数**：T1 / batch 1、warmup 128、qpairs 4、verify false、读 1 遍（10,128 keys）。
+
+**⇒ 为什么两套都要：**
+
+| 指标 | 来源 | 作用 |
+|---|---|---|
+| `read_us` 及 phase 四段 | `get_into_breakdown` | 客户端侧拆解 |
+| **`roundtrip`** | **SPDK trace（`SPDK_URMA_TRACE=1`）** | **残差 = read_us − roundtrip 需要它** |
+
+## 5. 要提取的数据
+
+### 5.1 phase 四段（对全部 breakdown 行聚合）
+
+| 字段 | mean | p50 | 占比 |
+|---|---|---|---|
+| `read_us` | | | 100% |
+| `nof_submit_us` | | | |
+| `nof_prepare_us` | | | |
+| **`completion_wait_us`** | | | |
+| `read_unattributed_us` | | | |
+
+**必须核对：四段之和 == `read_us`（精确到整数）。**
+
+### 5.2 roundtrip（从 SPDK trace）
+
+- `roundtrip mean` / `p50`
+- **与历史 38.72 差多少**
+
+### 5.3 核心计算（**本单的产出**）
+
+```
+残差 = read_us − roundtrip
+     = (completion_wait_us − roundtrip) + read_unattributed_us
+       + nof_prepare_us + nof_submit_us
+```
+
+**⇒ 请把等号右边四项分别算出来，看它们如何构成残差。**
+
+**⇒ 目标：解释历史那 35.78µs（= 74.5 − 38.72）分别落在哪几项。**
+
+### 5.4 环境复现核对
+
+| 指标 | 历史（NOF-163，null bdev，4M·E1） | 本单 | 差 |
+|---|---|---|---|
+| `read_us` | 74.5 | | |
+| `roundtrip` mean | 38.72 | | |
+| `query_us` | 88.5 | | |
+
+**⇒ 若 `read_us` 与 74.5 相差 >20%，说明环境未真正复现，要说明原因。**
+
+## 6. 回执必答（第一行）
+
+**`read_us` mean/p50；phase 四段各自 mean 及是否加总等于 read_us；`roundtrip` mean/p50；残差实测值；残差四项分解各多少；`read_us` 与历史 74.5 差多少；`master_key_count`；有无失败。**
+
+**原文要求**：贴 **5 行**完整 `get_into_breakdown`（含 phase 字段）+ **5 行** SPDK trace 样本。
+
+## 7. 边界
+
+- **`-Z` 不能带 `-d` 或 `-R`**；两 target 都要 `-Z`。
+- **不带任何 vsegment 参数**（plain 模式）。
+- `SPDK_URMA_TRACE` **只在客户端开**，target 不开（避免 target 侧 trace 干扰）。
+- **日志量控制**：10,000 keys 约产生 10 MB breakdown + SPDK trace；原始日志放 `/tmp`，归档只留统计与样本（≤1MB/件）。
+- **结束后保持 null bdev 状态，不要自行换回 RAID0**（换回要重启 + 重写，等后续指示）。
+- 保留 `vseg_nof181s5` / `vseg_nof180` / `vseg_nof179` / `vseg_nof174a` / `plain_nof135p` 前缀不碰（它们会随 target 换 null 而失效，但 etcd 记录保留备查）。
+- 若 `roundtrip` 在 SPDK trace 里取不到（`opcode=2` 过滤不对），**如实回报并给出 trace 里的实际字段**，不要猜。
+- 产物 `run/nof183_*.txt`（≤4 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
