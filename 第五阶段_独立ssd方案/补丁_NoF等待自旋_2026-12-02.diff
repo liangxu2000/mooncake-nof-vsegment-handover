@@ -1,0 +1,86 @@
+diff --git a/mooncake-store/include/transfer_task.h b/mooncake-store/include/transfer_task.h
+index 2706c7d..da6f51e 100644
+--- a/mooncake-store/include/transfer_task.h
++++ b/mooncake-store/include/transfer_task.h
+@@ -4,6 +4,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <memory>
+@@ -245,6 +246,37 @@ class MemcpyOperationState : public OperationState {
+     }
+ };
+ 
++// ---------------------------------------------------------------------------
++// Spin-before-block for the NoF wait path.
++//
++// At 4 MiB single-IO the wait window is roughly the NoF round trip (~39 us),
++// while a condition-variable round trip costs 12-16 us. Spinning that window
++// away is far cheaper than a futex wait/wake pair, and costs nothing once the
++// caller would have blocked anyway. Rounds are tunable via
++// MC_NOF_WAIT_SPIN_ROUNDS (default 2000, ~25 us on x86 pause); 0 disables.
++// ---------------------------------------------------------------------------
++inline void NofCpuRelax() {
++#if defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#elif defined(__aarch64__)
++    asm volatile("yield" ::: "memory");
++#else
++    std::this_thread::yield();
++#endif
++}
++
++inline int NofWaitSpinRounds() {
++    static const int rounds = []() -> int {
++        const char* raw = std::getenv("MC_NOF_WAIT_SPIN_ROUNDS");
++        if (raw == nullptr || *raw == '\0') return 2000;
++        char* end = nullptr;
++        const long parsed = std::strtol(raw, &end, 10);
++        if (end == raw || parsed < 0) return 2000;
++        return static_cast<int>(parsed);
++    }();
++    return rounds;
++}
++
+ /**
+  * @brief Operation state for local memcpy transfers
+  */
+@@ -255,8 +287,7 @@ class SpdkNofOperationState : public OperationState {
+         : OperationState(trace_id), track_timing_(track_timing) {}
+ 
+     bool is_completed() override {
+-        std::lock_guard<std::mutex> lock(mutex_);
+-        return result_.has_value();
++        return done_.load(std::memory_order_acquire);
+     }
+ 
+     void set_completed(
+@@ -271,11 +302,17 @@ class SpdkNofOperationState : public OperationState {
+                 completed_at_ = std::chrono::steady_clock::now();
+             }
+             result_.emplace(error_code);
++            done_.store(true, std::memory_order_release);
+         }
+         cv_.notify_all();
+     }
+ 
+     void wait_for_completion() override {
++        const int spin_rounds = NofWaitSpinRounds();
++        for (int i = 0; i < spin_rounds; ++i) {
++            if (done_.load(std::memory_order_acquire)) return;
++            NofCpuRelax();
++        }
+         std::unique_lock<std::mutex> lock(mutex_);
+         cv_.wait(lock, [this] { return result_.has_value(); });
+     }
+@@ -300,6 +337,7 @@ class SpdkNofOperationState : public OperationState {
+     }
+ 
+    private:
++    std::atomic<bool> done_{false};
+     bool track_timing_ = false;
+     std::unique_ptr<NofTransferTiming> timing_;
+     std::chrono::steady_clock::time_point completed_at_{};
