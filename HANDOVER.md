@@ -9783,6 +9783,123 @@ strings <bench 路径> | grep -c "URMA_SLOW_IO"
 - 若某问题在源码里找不到答案，**明确写「未找到」并说明查了哪些位置**，不要推测。
 - 产物 `run/nof189_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-190（**把 bench 对应的源码原样搬进仓库，供开发侧本地读** · 2026-12-02 13:15 派）
+
+## 0. 为什么这样干
+
+**开发侧（本地 Windows）连不上 node2/3/4（node3/node4 拒绝握手、node2 超时），无法直接读测试机源码。**
+
+**⇒ 但读代码必须读**与 bench 二进制完全一致的那一份**，不能用本地 `be10be29` 副本代替。**
+
+**⇒ 解法：把关键源文件原样复制到 handover 仓库的一个目录里，提交并 push，开发侧 pull 下来自己读。**
+
+## 1. 要确认的事（**先做，决定搬哪份**）
+
+### 1.1 找到 bench 对应的源码树
+
+**handover 记录里 bench 内嵌源码路径是：**
+
+```
+/home/yin/nof/mooncake-vesegment/mooncake-store/src/client_service.cpp
+```
+
+**⇒ 但那是旧记录，必须**重新确认**当前 bench 二进制的真实来源。**
+
+```bash
+# 1) 当前用的 bench
+BENCH=$(pgrep -af "stress_cluster_bench" | head -1 | awk '{print $NF}')
+# 或从 scripts 里找实际调用路径
+
+# 2) 二进制里内嵌的源路径（字符串里找）
+strings "$BENCH" | grep -E "mooncake-store/src/(real_client|client_service|spdk_wrapper)" | sort -u | head
+
+# 3) 二进制 md5
+md5sum "$BENCH"
+```
+
+### 1.2 验证源码树确实匹配
+
+```bash
+SRC=<上一步定位到的源码根>
+grep -c "phase_sampled"        $SRC/mooncake-store/src/real_client.cpp     # 必须 > 0
+grep -c "completion_wait_us"   $SRC/mooncake-store/src/real_client.cpp     # 必须 > 0
+grep -c "read_unattributed_us" $SRC/mooncake-store/src/real_client.cpp     # 必须 > 0
+```
+
+**⇒ 三项都 > 0 才说明这份源码是对的。任一项为 0 ⇒ 停手回报，别搬错版本。**
+
+### 1.3 记录版本标识
+
+```bash
+cd "$SRC" && git rev-parse HEAD 2>/dev/null || echo "非 git 仓库"
+git status --short 2>/dev/null | head -20    # 有无本地改动
+```
+
+**⇒ 若有未提交改动，必须记录（说明源码与任何上游 commit 都不同）。**
+
+## 2. 要搬的文件（**完整文件，不要片段**）
+
+**复制到 handover 仓库的 `_src_snapshot/` 目录，保持相对路径结构：**
+
+```bash
+mkdir -p <handover>/_src_snapshot/mooncake-store/src/spdk
+mkdir -p <handover>/_src_snapshot/spdk/lib/nvme
+
+# Mooncake 侧（phase 字段与提交/轮询路径）
+cp $SRC/mooncake-store/src/real_client.cpp        <handover>/_src_snapshot/mooncake-store/src/
+cp $SRC/mooncake-store/src/client_service.cpp     <handover>/_src_snapshot/mooncake-store/src/
+cp $SRC/mooncake-store/src/transfer_task.cpp      <handover>/_src_snapshot/mooncake-store/src/
+cp $SRC/mooncake-store/src/spdk/spdk_wrapper.cpp  <handover>/_src_snapshot/mooncake-store/src/spdk/
+cp $SRC/mooncake-store/src/spdk/*.h               <handover>/_src_snapshot/mooncake-store/src/spdk/ 2>/dev/null
+
+# SPDK 侧（roundtrip 与 tick 打点）
+cp <SPDK源码>/lib/nvme/nvme_urma.c                <handover>/_src_snapshot/spdk/lib/nvme/
+```
+
+**⇒ SPDK 源码路径从 bench 的编译记录里找；若找不到，从 `strings $BENCH | grep "lib/nvme/nvme_urma"` 推断。**
+
+**⇒ 若某个文件不存在，如实记录，不要留空占位。**
+
+## 3. 附带一份说明文件
+
+**写 `_src_snapshot/README.md`，内容：**
+
+| 项 | 值 |
+|---|---|
+| bench 路径与 md5 | |
+| Mooncake 源码根 | |
+| Mooncake git HEAD | |
+| 有无未提交改动 | |
+| SPDK 源码根 | |
+| SPDK git HEAD（若有） | |
+| 三项 grep 结果（phase_sampled / completion_wait_us / read_unattributed_us） | |
+| 复制时间 | |
+
+## 4. 提交与推送
+
+```bash
+cd <handover>
+git add _src_snapshot/
+git commit -m "源码快照：与 bench <md5> 匹配的 Mooncake + SPDK 关键文件（供开发侧本地读）"
+git -c http.proxy= -c https.proxy= push origin HEAD:main
+```
+
+**⇒ 推送后告知 commit hash 与文件总大小。**
+
+## 5. 回执必答（第一行）
+
+**bench md5**；**Mooncake 源码根与 git HEAD（或「非 git」）**；**三项 grep 是否都 > 0**；**实际搬了哪些文件、各多大**；**commit hash**。
+
+## 6. 边界
+
+- **纯复制 + 提交**，不编译、不改码、不跑测试、不动 target/master。
+- **不要「顺手美化」或删注释** —— 要原样，否则行号对不上。
+- **不要复制整个仓库**，只搬第 2 节列的这几个文件（加上必要的 .h）。
+- 若源码树里有未提交改动，**不要 checkout 或 stash**，原样复制即可。
+- 产物放 `_src_snapshot/`，**该目录是临时快照，开发侧读完会删**，不要往里加别的东西。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
