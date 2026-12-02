@@ -8679,6 +8679,112 @@ free -g
 - 若步骤 0 发现外部干扰，**停手回报，不硬跑**。
 - 产物 `run/nof180_*.txt`（≤5 个、每个 ≤1MB）。
 
+---
+
+# NOF-181（**stripe 梯度：画出「task 数 vs P50」曲线，验证 596µs 是否合理** · 2026-12-02 10:29 派）
+
+## 0. 疑点
+
+**同样 32 个 128 KiB IO 发到盘上，两种配置差 372µs：**
+
+| 配置 | child / task 数 | 每 key 的 IO | IO 大小 | P50 |
+|---|---|---|---|---|
+| stripe=2 MiB（NOF-176） | **2** | 32 × 128 KiB | 128 KiB | **224.96** |
+| stripe=128 KiB（NOF-180） | **32** | 32 × 128 KiB | 128 KiB | **596.63** |
+
+**⇒ 盘看到的东西一模一样，只有 task 数不同。**
+
+**⇒ 用户判断「596µs 不对劲」，本单验证：这 372µs 是不是真由 task 数造成，代价怎么随 task 数变化。**
+
+## 1. 为什么不做 qpairs 实验（**已被代码排除**）
+
+`spdk_wrapper.cpp:137-154`：
+
+```cpp
+struct nof_io_lane { struct spdk_nvme_qpair *qpair = nullptr; ... };
+/* 每个业务 lane 由一个 worker 独占 */
+std::vector<std::unique_ptr<nof_io_lane>> io_lanes;
+```
+
+**⇒ 一个 lane = 一个 qpair + 一个**独占的 worker**。**
+**⇒ 我们是 **T1 单线程**，只有 1 个 worker ⇒ **只能占 1 个 lane，其余闲置**。**
+**⇒ 所以 `--nof_qpairs_per_segment` 在单并发下不产生差别，这个实验没有意义。**
+
+**⇒ 本轮只做 stripe 梯度，变量唯一：task 数。**
+
+## 2. 实验设计
+
+### 2.1 五个梯度点（chunk 恒定 128 KiB）
+
+| 编号 | `stripe_size` | task 数 | child 大小 | 每 key 的 IO 数 |
+|---|---|---|---|---|
+| **S1** | `2097152`（2 MiB） | **2** | 2 MiB | 32 |
+| **S2** | `1048576`（1 MiB） | **4** | 1 MiB | 32 |
+| **S3** | `524288`（512 KiB） | **8** | 512 KiB | 32 |
+| **S4** | `262144`（256 KiB） | **16** | 256 KiB | 32 |
+| **S5** | `131072`（128 KiB） | **32** | 128 KiB | 32 |
+
+**⇒ IO 数恒为 32、IO 大小恒为 128 KiB、qpair 恒为 1 个/segment ⇒ 只有 task 数在变。**
+
+### 2.2 每臂流程（**target 不动，只重启 master**）
+
+**⇒ 关键：target 布局（RAID0、1 ns）不变，所以不用重启 target、不用等 75s。**
+
+**⇒ 每臂只需：起新 master → 注册 2 段 → 写 5000 keys → 读 8 轮。**
+
+| 步 | 操作 |
+|---|---|
+| 1 | 停上一臂的 master |
+| 2 | 起新 master：`--cluster_id=vseg_nof181<si> --rpc_port=50056 --vsegment_member_count=2 --vsegment_stripe_size=<上表值> --vsegment_member_extent_size=274877906944 --vsegment_io_alignment=4096 --vsegment_required_medium=nof`，oplog 关，必带 `MC_STORE_PARTITION_SLOT_COUNT=1` |
+| 3 | `nof_register` 2 段（各 512 GiB） |
+| 4 | 核 `nof_segment_total_capacity_bytes` ≠ 0 |
+| 5 | 写 **`--num_keys=2500`**（`member_count=2` ⇒ 按段计 ⇒ 2 段 = **5,000 keys**） |
+| 6 | 核 `master_key_count == 5000`（不是就调整） |
+| 7 | 读 **8 轮**（每轮约 2 s，因数据量只有 20 GiB） |
+
+**⇒ 为什么用 5000 keys 而不是 60000：**
+
+- 目的只是画曲线比较相对值，不需要 60k
+- 20 GiB 远超每遍 400 MiB 的慢程，够稀释
+- 每臂只需约 12 s 写 + 16 s 读 ⇒ **5 臂总计约 5 分钟**
+
+### 2.3 判据
+
+**先核数据量**：每臂 `master_key_count == 5000`。
+
+**核心看曲线：**
+
+| 曲线形状 | 结论 |
+|---|---|
+| **近似线性上升** | task 成本恒定，可算出 **µs/task**（= 斜率） |
+| **有明显拐点**（如 16→32 突跳） | 阈值效应（队列满 / 资源耗尽 / 锁竞争加剧） |
+| **2 MiB→1 MiB 就大幅上升** | 与 task 数无关，是别的机制 |
+| **各点基本持平** | 说明 596µs 另有原因，需重查 |
+
+**同时要算出：**
+
+- 每个点的 P50（8 轮中位）
+- spread
+- **与 S1（2 task，225µs 量级）的差值**
+- **每多一个 task 的增量成本**（相邻两点差值 ÷ task 数差）
+
+## 3. 回执必答（第一行）
+
+**五个点的 P50（8 轮中位）+ spread**；**曲线形状判断（线性/拐点/无关/持平）**；**µs/task 的估算值**；每臂 `master_key_count`；有无失败。
+
+**特别要求：给出「task 数 → P50」的完整数据表**（task 数 2/4/8/16/32 对应 P50），便于开发侧画图。
+
+## 4. 边界
+
+- **target 全程不动**（不重启、不改 ns、不等 75s）。
+- **chunk 恒定 128 KiB**（不设 `MC_NOF_SUBMIT_CHUNK_BYTES`）。
+- 不设 `MC_NVME_NUM_IO_QUEUES`。
+- 每臂新 cluster（`vseg_nof181s1` ~ `s5`），**不删 `vseg_nof180` / `vseg_nof179` / `vseg_nof174a` / `plain_nof135p`**。
+- etcd 当前 2.876 GB / 8 GiB，每臂约 +7 MB（5000 keys），**够用但仍要每臂前查一次**。
+- **写前必核 `--num_keys` 语义**：`member_count=2` 是按段计（NOF-180 已验证 30000→60000）。
+- 若某臂 `Allocate` 报 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`，先重试（启动瞬态），仍失败则记录并继续下一臂。
+- 产物 `run/nof181_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
