@@ -8844,6 +8844,130 @@ std::vector<std::unique_ptr<nof_io_lane>> io_lanes;
 - 若某臂 `Allocate` 报 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`，先重试（启动瞬态），仍失败则记录并继续下一臂。
 - 产物 `run/nof181_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-182（**拆开 35.78µs 客户端残差：用现有 breakdown 打点** · 2026-12-02 11:41 派）
+
+## 0. 目标
+
+**E1 · 4 MiB · 单 IO 下，`read_us` 74.5µs 里有 35.78µs 不属于 roundtrip（38.72µs）。**
+
+**⇒ 用户认为这段太大，要拆开看。**
+
+**⇒ 代码里已有现成打点，本单只做一件事：把它打开、测一次、把字段拿回来。**
+
+## 1. 现成打点（`real_client.cpp` 的 `get_into_breakdown`）
+
+**每次 `get_into` 输出一行，字段：**
+
+```
+query_us[] select_us[] local_endpoints_us[] select_replica_us[]
+read_us[] offload_rpc_us[] transfer_data_us[] release_buffer_us[]
+read_overhead_us[] total_us[] type[] mode[] status[] replica_count[]
+```
+
+**代码里的拆解公式（`:4579`）：**
+
+```cpp
+const uint64_t known_read_us =
+    offload_rpc_us + transfer_data_us + release_buffer_us;
+const uint64_t read_overhead_us =
+    read_us > known_read_us ? read_us - known_read_us : 0;
+```
+
+**⇒ 所以 `read_us` 已被拆成四段，`read_overhead_us` 就是「这三项之外还剩多少」。**
+
+**⇒ 本单要拿到的就是这四项各是多少。**
+
+## 2. 步骤一：确认开关（**先做，不做后面白搭**）
+
+**历史（NOF-163）用的诊断配置：**
+
+```bash
+MC_STORE_TRANSFER_DIAG=1
+MC_NOF_SLOW_TRACE_THRESHOLD_US=1
+```
+
+**⇒ `MC_STORE_TRANSFER_DIAG=1` 是打开 breakdown 日志的关键（对应代码里的 `ShouldSampleHiFreqLog`）。**
+
+**先确认：**
+
+```bash
+# 1) 这个 env 的语义（源码里怎么读的）
+grep -rn "MC_STORE_TRANSFER_DIAG" <Mooncake 源码>/mooncake-store/src/ | head -5
+
+# 2) 或者直接试：设上它跑 2 个 key，看日志里有没有 get_into_breakdown 行
+MC_STORE_TRANSFER_DIAG=1 <bench> ... > /tmp/probe.log 2>&1
+grep -c "get_into_breakdown" /tmp/probe.log
+```
+
+**判据**：能找到 `get_into_breakdown` 行 ⇒ 开关有效，继续；找不到 ⇒ **停手回报**，写清试了哪些方式。
+
+## 3. 步骤二：环境（**尽量少动**）
+
+**⇒ 当前 target 是 RAID0 + 真实盘，不重启（避免 75s 等待）。**
+
+**⇒ 用 plain 模式**（不带 vsegment 参数），因为 4 MiB 单 IO 只在 plain 下成立：
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| 数据路径 | **plain NoF** | 不是 vsegment（vsegment 下 member_count=2 时 stripe 最大 2 MiB，做不到 1 child） |
+| chunk | **`MC_NOF_SUBMIT_CHUNK_BYTES=4194304`**（4 MiB） | **关键：一个 key 一个 IO** |
+| URMA IO 上限 | `SPDK_URMA_MAX_IO_SIZE=8388608` | 允许 4 MiB 单包 |
+| EID | **客户端 E1（`SPDK_URMA_EID_INDEX=1`）+ target E0** | — |
+| 并发 | T1 / batch 1 | — |
+| warmup | 128 | — |
+| qpairs | 4 | — |
+| **keys** | **400**（不是 60k） | **日志量考虑**：NOF-163 探针 400 keys 产生 2.71 MB 日志，60k 会到约 400 MB |
+
+**⇒ 为什么用 400 keys 够：NOF-163 探针 400 keys 的 roundtrip mean 94.30 与正式 60k 的 94.16 几乎一致。**
+**⇒ 残差是客户端侧处理，与数据量无关，400 keys 完全够。**
+
+## 4. 步骤三：测并提取
+
+| 步 | 操作 |
+|---|---|
+| 1 | 起 master（`plain` 模式、不带 vsegment 参数、`oplog` 关） |
+| 2 | `nof_register` 两 target 各 1 段 |
+| 3 | 写 400 keys（4 MiB），核 `master_key_count == 400` |
+| 4 | 客户端设 `MC_STORE_TRANSFER_DIAG=1` + `MC_NOF_SUBMIT_CHUNK_BYTES=4194304` + `SPDK_URMA_EID_INDEX=1`，**读 1 遍**（400 + 128 warmup） |
+| 5 | **从日志提取所有 `get_into_breakdown` 行，做统计** |
+
+**提取要求（对 400 个 key 的 breakdown 行做聚合）：**
+
+| 字段 | 要给的统计 |
+|---|---|
+| `read_us` | mean / p50 |
+| **`offload_rpc_us`** | **mean（很可能是 0，要确认）** |
+| **`transfer_data_us`** | **mean / p50** |
+| **`release_buffer_us`** | **mean** |
+| **`read_overhead_us`** | **mean / p50** |
+| `query_us` | mean（核对是否 ≈88.5） |
+
+**⇒ 关键核对：`transfer_data_us` 是否 ≈ roundtrip 38.72。**
+
+| 若 | 说明 |
+|---|---|
+| `transfer_data_us ≈ 38.7` | **说明 35.78 = offload_rpc + release_buffer + read_overhead，三项可加** |
+| `transfer_data_us ≈ 74.5` | 说明它已含全部，那 35.78 在它内部 —— 需要另找打点 |
+| 其他 | 如实记录，给出你对不上差多少 |
+
+## 5. 回执必答（第一行）
+
+**开关是否有效**（`get_into_breakdown` 行数）；**`read_us` / `transfer_data_us` / `release_buffer_us` / `read_overhead_us` / `offload_rpc_us` 的 mean**；**`transfer_data_us` 与 roundtrip 38.72 差多少**；**35.78µs 最终落在哪几项**；`master_key_count`；有无失败。
+
+**原文要求**：贴 **10 行**完整 `get_into_breakdown` 日志（不要摘要），便于核对字段格式。
+
+## 6. 边界
+
+- **不重启 target**（避免 75s 等待与瞬态失败）。
+- **不改大页、不改源码、不改 spdiag 配置。**
+- 只写 400 keys，**不写 60k**（日志量太大）。
+- 诊断开关只加 `MC_STORE_TRANSFER_DIAG=1`，**先不启用 `SPDK_URMA_TRACE`**（那是另一套 trace，会互相干扰）。
+- 清理时只删本单 cluster，**不得碰 `vseg_nof181s5` / `vseg_nof180` / `vseg_nof179` / `vseg_nof174a` / `plain_nof135p`**。
+- 若 `MC_STORE_TRANSFER_DIAG=1` 不产生 breakdown 日志，**停手回报**，不要自己改代码加打点。
+- 产物 `run/nof182_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
