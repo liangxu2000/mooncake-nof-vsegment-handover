@@ -9658,6 +9658,116 @@ export SPDK_URMA_EID_INDEX=1
 - 环境保持 null bdev。
 - 产物 `run/nof188_*.txt`（≤2 个、每个 ≤1MB）。
 
+---
+
+# NOF-189（**完全拆解：phase 四段的计时起止点与可优化项（纯代码调研）** · 2026-12-02 13:13 派）
+
+## 0. 为什么必须上机查
+
+**开发侧本地代码（`be10be29`）的 `real_client.cpp:4590-4600` 只有：**
+```
+offload_rpc_us / transfer_data_us / release_buffer_us / read_overhead_us
+```
+
+**而测试机输出的字段是：**
+```
+phase_sampled / vsegment_resolve_us / nof_submit_us / nof_prepare_us
+completion_wait_us / read_unattributed_us / fallback_path / metadata_lookup_us
+```
+
+**⇒ 测试机跑的代码比 `be10be29` 新，本地无此版本 ⇒ 只能在测试机上读源码。**
+
+**⇒ 本单是**纯代码调研**，不跑测试、不改代码、不动环境。**
+
+## 1. 要回答的核心问题（**按重要性排序**）
+
+### Q1（最关键）：`completion_wait_us` 与 `roundtrip_us` 的窗口是否重叠？
+
+**这是判断「多等 17.89µs 是真是假」的唯一依据。**
+
+**必须找到并贴出：**
+
+| 计时器 | 起点代码行 | 终点代码行 |
+|---|---|---|
+| `completion_wait_us` | | |
+| `roundtrip_us`（SPDK trace 里） | `initiator_submit_tick` 打在哪 | `initiator_complete_tick` 打在哪 |
+| `nof_submit_us` | | |
+| `nof_prepare_us` | | |
+| `read_unattributed_us` | 怎么算的（是减出来的还是独立 tick） | |
+
+**⇒ 然后画出时间轴，判断：**
+
+```
+initiator_submit_tick 在 nof_submit 之内还是之外？
+  在之内 ⇒ roundtrip 包含了一段被 nof_submit_us 也算过的时间 ⇒ 有重叠
+  在之外 ⇒ 两个窗口首尾相接 ⇒ 17.89 是真多等
+```
+
+### Q2：`nof_submit` 返回后到开始 poll，中间有没有代码
+
+**⇒ 找 `nof_submit` 调用点之后的代码路径，看是否先做了别的事（状态机推进、日志、内存分配、下一个 task 准备）。**
+
+**⇒ 若有，把这部分代码贴出来。**
+
+### Q3：poll 的实现与调用频率
+
+**⇒ 找 `spdk_nvme_qpair_process_completions` 的所有调用点，回答：**
+
+| 问题 | 为什么问 |
+|---|---|
+| 是忙轮询还是带 sleep/yield？ | 若带 sleep，就是多等的直接来源 |
+| 一次 poll 收几个完成？ | 收得少会导致重复 poll |
+| poll 之前有没有 `spdk_thread_poll` 或类似调度？ | 调度会引入延迟 |
+| 有没有批量/超时阈值？ | 有阈值就会攒批 |
+
+### Q4：`read_unattributed_us` 到底包含什么
+
+**⇒ 若它是 `read_us - (submit + prepare + completion_wait)` 减出来的，要确认减法在代码哪一行。**
+
+**⇒ 并找出这个窗口里**实际执行了哪些操作**（按代码顺序列出）。**
+
+### Q5：可优化项清单
+
+**⇒ 基于 Q1–Q4，列出所有可动的点，每条给出：**
+
+| 项 | 预期收益（µs） | 改动量 | 风险 |
+|---|---|---|---|
+| 例：poll 前去掉某次日志 | ? | 1 行 | 低 |
+
+**⇒ 预期收益要基于已测数据推断，不要凭空给。**
+
+## 2. 执行方式
+
+| 步 | 操作 |
+|---|---|
+| 1 | 在测试机定位 Mooncake 源码树（bench 二进制对应的版本，**不是你随便找的副本**） |
+| 2 | 记录版本信息：`git log -1 --format=%H` 或文件 md5，证明与 bench 二进制匹配 |
+| 3 | 按 Q1–Q5 逐项查，**每项都贴代码原文（含行号）** |
+| 4 | 最后给一条时间轴图（文本即可），标出各 tick 的位置 |
+
+**⇒ 判断源码与 bench 是否匹配的依据：**
+
+```bash
+# bench 二进制的 md5
+md5sum <bench 路径>
+# 源码树里 real_client.cpp 是否含 phase_sampled
+grep -c "phase_sampled" <源码>/mooncake-store/src/real_client.cpp
+```
+
+**⇒ `grep` 计数 > 0 才说明这份源码是对的。**
+
+## 3. 回执必答（第一行）
+
+**源码版本（git hash 或 md5）与 bench 是否匹配**；**Q1 的答案：两个窗口是否重叠**（这决定 17.89 真假）；**Q2 的答案：submit 到 poll 之间有没有空转代码**；**Q3 的答案：poll 是忙轮询还是带让出**；**Q5 的可优化项清单**。
+
+## 4. 边界
+
+- **纯读代码 + 只读命令**，不编译、不改码、不跑 bench、不动 target/master。
+- **不要用本地副本的结论代替** —— 本地 `be10be29` 版本不匹配已证。
+- 贴代码要带**文件路径 + 行号**，不要只贴片段。
+- 若某问题在源码里找不到答案，**明确写「未找到」并说明查了哪些位置**，不要推测。
+- 产物 `run/nof189_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
