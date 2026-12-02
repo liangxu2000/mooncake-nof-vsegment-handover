@@ -10322,6 +10322,118 @@ export MC_NOF_WAIT_SPIN_ROUNDS=0        # ★ 关闭自旋
 - 环境保持 null bdev，不换回 RAID0。
 - 产物 `run/nof193_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-194（**回退自旋补丁 + 查线程与核的绑定关系** · 2026-12-02 16:55 派）
+
+## 0. 为什么查这个
+
+**NOF-193 证明：调用者自旋 25µs 会让 `read_us` 从 69.17 涨到 85.19。**
+
+**⇒ 因为 `SpdkNofWorkerPool` 有独立 worker 线程负责提交 IO 和处理 completion，自旋把 worker 饿死了。**
+
+**⇒ 反过来推出：那 17.89µs 延迟在 **worker 侧**，不在等待侧。**
+
+**⇒ 所以第一步要搞清：bench 主线程、worker 线程、reactor 线程分别跑在哪些核上，有没有挤在一起。**
+
+**⇒ 如果挤在一起，**绑到不同核是零改码的优化**，可能直接降十几微秒。**
+
+## 1. 先回退（**必须先做，否则测出来的都是带补丁的**）
+
+```bash
+# 1) 恢复旧 bench
+BENCH=<bench 路径>
+cp -a "${BENCH}.nof192bak" "$BENCH"
+md5sum "$BENCH"        # 必须回到 bb4a07a3319faae7f74214f4d0ee0a4b
+
+# 2) 撤销源码改动
+cd <Mooncake 源码根>
+git checkout -- mooncake-store/include/transfer_task.h
+git status --short      # 应为空
+```
+
+**⇒ md5 不对或 status 不空 ⇒ 停手回报。**
+
+## 2. 查线程拓扑（**本单核心**）
+
+### 2.1 跑 bench 时采样线程与 CPU
+
+**用旧 bench（无补丁），A 组配置（`MC_NOF_WAIT_SPIN_ROUNDS` 不用管了，已回退）：**
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+```
+
+**bench 启动后，另开窗口每秒采样：**
+
+```bash
+BENCH_PID=$(pgrep -f stress_cluster_bench | head -1)
+
+# 线程列表 + 当前所在 CPU（psr）
+ps -L -o pid,tid,psr,pcpu,stat,comm -p "$BENCH_PID" | sort -k3 -n
+
+# 每个线程的亲和性掩码
+for t in /proc/$BENCH_PID/task/*; do
+    tid=$(basename "$t")
+    echo -n "tid=$tid comm=$(cat $t/comm 2>/dev/null) affinity="
+    taskset -p -c "$tid" 2>/dev/null || echo "?"
+done
+```
+
+**⇒ 至少采 5 次（每 2 秒一次），取**出现次数最多的核**。**
+
+### 2.2 关键线程识别
+
+**要找的是这几类：**
+
+| 线程类型 | 识别线索 |
+|---|---|
+| **bench 主线程** | `comm` 是 `stress_cluster` 或进程名本身 |
+| **SpdkNof worker** | `comm` 可能含 `nof`、`worker`、或 pool 名字 |
+| **SPDK reactor** | `comm` 可能含 `reactor`、`dpdk` |
+| **heartbeat** | `comm` 含 `heartbeat` |
+
+**⇒ 如果 `comm` 被截断（Linux 只显示 15 字符），用 `cat /proc/<pid>/task/<tid>/comm` 取全长。**
+
+### 2.3 同时看 node4 target 侧
+
+**⇒ target 有 6 个 reactor（`-m [2-7]`），也采一次：**
+
+```bash
+TARGET_PID=$(pgrep -f nvmf_tgt | head -1)
+ps -L -o pid,tid,psr,pcpu,stat,comm -p "$TARGET_PID" | sort -k3 -n
+```
+
+## 3. 判据
+
+**核心问题：bench 的调用者线程和 worker 线程是否在同一个核？**
+
+| 情况 | 结论 | 后续 |
+|---|---|---|
+| **同核（或同超线程对）** | **就是它** | 下一单试 `taskset` 把两者分开 |
+| **不同核，但同 NUMA** | 部分影响 | 试跨 NUMA 分开 |
+| **完全分开** | 排除此项 | 转查 worker 循环效率（本次失败的相反方向：让 worker 不睡） |
+
+**⇒ 还要看：worker 线程是不是在**多个核之间漂移**（`psr` 每次采样都变）—— 漂移本身就有开销。**
+
+## 4. 回执必答（第一行）
+
+**回退是否完成（bench md5 是否回到 `bb4a07a3`、源码 status 是否为空）**；**bench 主线程在哪个核**；**SpdkNof worker 线程在哪个核（有几个）**；**两者是否同核**；**是否漂移**；**node4 target 的 6 个 reactor 分布**；**给出判断：是否值得试绑核。**
+
+**⇒ 附一条：`nproc` 与 `lscpu | grep -E "NUMA|Socket|Core"` 的摘要，便于判断核布局。**
+
+## 5. 边界
+
+- **只读采样**，不绑核、不改配置、不改源码。
+- 回退动作（cp 恢复 bench、git checkout）**允许且必须做**。
+- 不重启 target/master，不重写数据（10000 keys 还在）。
+- 环境保持 null bdev。
+- 产物 `run/nof194_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
