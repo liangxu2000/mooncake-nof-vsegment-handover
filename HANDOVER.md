@@ -10052,6 +10052,123 @@ done
 - 只读 + 导出 diff。
 - 产物 `run/nof191_*.{diff,patch,txt}`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-192（**应用自旋补丁 + 重编 + 三组验证** · 2026-12-02 16:25 派）
+
+## 0. 目标
+
+**验证补丁 `补丁_NoF等待自旋_2026-12-02.diff` 是否真能把 `completion_wait_us` 里的唤醒开销降下来。**
+
+**⇒ 预期 `read_us` 从 **70.13** 降到 **55–58**（−12~−16µs）。**
+
+## 1. 前置：备份旧 bench（**必须先做**）
+
+```bash
+BENCH=<当前 bench 路径>
+OLD_MD5=bb4a07a3319faae7f74214f4d0ee0a4b
+
+md5sum "$BENCH"                                    # 必须等于 OLD_MD5，否则停手
+cp -a "$BENCH" "${BENCH}.nof192bak"                # 备份，回退用
+```
+
+**⇒ 备份不成功不许继续。**
+
+## 2. 应用补丁
+
+```bash
+cd <Mooncake 源码根>                               # HEAD 必须是 aadab957
+git status --short                                  # 应为空
+git apply --check <补丁路径>                         # 应无输出
+git apply <补丁路径>
+git status --short                                  # 应只有 transfer_task.h 一个 M
+git diff --stat                                     # 应为 1 file changed, 40 insertions(+), 2 deletions(-)
+```
+
+**判据：`git diff --stat` 必须是 **+40/−2**。数字对不上 ⇒ 停手回报，不要编译。**
+
+## 3. 重编
+
+```bash
+cd <build 目录>
+time cmake --build . --target stress_cluster_bench -j 16
+```
+
+**⚠️ 编译可能要 10–30 分钟。要求：**
+
+- **`run_in_background` 或分段执行，每 30 秒输出一次进度**
+- **不要把输出接到 `tail` / `head`（会被缓冲，全程无回显）**
+- **编译失败 ⇒ 完整贴出错误（前后各 20 行），不要只贴最后一行**
+
+**编译成功后：**
+
+```bash
+md5sum "$BENCH"        # 应该不再是 bb4a07a3…
+ls -l "$BENCH"         # mtime 应为刚才
+```
+
+**⇒ 若 md5 没变，说明没真编进去 ⇒ 停手回报。**
+
+## 4. 三组验证
+
+**环境：保持现状（null bdev、`plain_nof183`、10000 keys、不重写数据）。**
+
+**客户端公共参数（NOF-187 定的口径）：**
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+# 不设：SPDK_URMA_TRACE / MC_NOF_SLOW_TRACE_THRESHOLD_US / SPDK_URMA_STAGE_TRACE_US
+```
+
+**三组只切一个变量：**
+
+| 组 | `MC_NOF_WAIT_SPIN_ROUNDS` | 目的 |
+|---|---|---|
+| **A** | **`0`**（关闭自旋） | **基线校验**：应与旧 bench 的 70.13 对得上（±2） |
+| **B** | 不设（=2000） | 默认行为，看是否降到 55–58 |
+| **C** | `8000` | 长自旋，看是否更低 |
+
+**⇒ 每组读 1 遍（10000 keys），遍间 `sleep 5`。**
+
+**⇒ 每遍记录：bench P50 / Avg、`read_us` mean+p50、`completion_wait_us` mean、`nof_submit_us`、`breakdown` 行数。**
+
+## 5. 判据
+
+**先看 A 组（最重要）：**
+
+| A 组 `read_us` | 结论 |
+|---|---|
+| **68–72**（与 70.13 一致） | **补丁没有改变基线行为** ⇒ 可以信 B/C |
+| 明显不同（<65 或 >75） | **说明补丁动了别的** ⇒ 停手回报，别继续 |
+
+**再看 B/C：**
+
+| B 组 `read_us` | 结论 |
+|---|---|
+| **≤ 60** | **补丁有效**，给出实际降幅 |
+| 60–68 | 部分有效，记录实际值 |
+| **≥ 68** | **自旋没起作用** ⇒ 回报并附 `completion_wait_us` 实际值 |
+
+**⇒ 同时给 `completion_wait_us` 三组的对比（A 应约 56.6，B 应明显更低）。**
+
+## 6. 回执必答（第一行）
+
+**旧 bench md5 与备份是否成功**；**`git diff --stat` 是否为 +40/−2**；**编译是否成功、新 bench md5**；**A/B/C 三组的 `read_us` 与 `completion_wait_us`**；**A 组是否与 70.13 对得上**；**实际降幅是多少**；有无失败。
+
+## 7. 边界
+
+- **改代码前必须备份旧 bench**；失败可 `cp -a` 回退。
+- **只改 `transfer_task.h` 一个文件**；`git diff --stat` 不对就停手。
+- **不重启 target**（补丁只影响客户端）。
+- **不重写数据**（10000 keys 还在）。
+- **编译必须报进度**，不许静默跑 20 分钟。
+- 若编译报错（如 `__builtin_ia32_pause` 不可用、`std::getenv` 找不到），**贴完整错误后停手**，不要自己改补丁。
+- 产物 `run/nof192_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
