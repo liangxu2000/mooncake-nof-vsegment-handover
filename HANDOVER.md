@@ -10912,6 +10912,131 @@ strings "$BENCH" | grep -c "MC_NOF_POLL_USE_CV"     # 必须 ≥ 1（确认编�
 - 环境保持 null bdev。
 - 产物 `run/nof196_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-198（**应用 v2 原子发布补丁 + 重编 + 验证** · 2026-12-03 16:36 派）
+
+## 0. 一句话
+
+**v1 只改了等待侧没改通知侧，失败。v2 两侧都改（worker 侧 release 闸门 + 删 notify + 内联 timing），这次验证 17.89µs 到底在不在通知侧。**
+
+## 1. 材料
+
+| 文件 | 位置 |
+|---|---|
+| 补丁 | `第六阶段_客户端开销优化/补丁_NoF原子发布_v2_2026-12-03.diff` |
+| 说明 | `第六阶段_客户端开销优化/补丁说明_NoF原子发布_v2_2026-12-03.md` |
+
+**⇒ 补丁是 LF，`git apply --check` 已通过。**
+
+**⇒ 预期 `git diff --stat` = **1 file changed, 100 insertions(+), 10 deletions(-)**。**
+
+## 2. ⚠️ 前置：**必须先回退 v1**
+
+**测试机当前源码是 v1 补丁状态（`M transfer_task.h`，+81/−2，bench `c5abfc97…`）。v2 补丁基于干净源码生成，不能直接盖在 v1 上。**
+
+```bash
+cd <Mooncake 源码根>
+
+# 1) 先确认当前是 v1 状态
+git diff --stat                                    # 应为 +81/-2
+
+# 2) 回退 v1
+git checkout -- mooncake-store/include/transfer_task.h
+git status --short                                  # 必须为空
+
+# 3) 应用 v2
+git apply --check <v2 补丁>                         # 应无输出
+git apply <v2 补丁>
+git diff --stat                                     # 必须 +100/-10
+```
+
+**⇒ `git diff --stat` 不是 +100/−10 ⇒ 停手回报，不编译。**
+
+## 3. 备份 + 重编
+
+```bash
+BENCH=<bench 路径>
+cp -a "$BENCH" "${BENCH}.nof198bak"                # 备份 v1 bench
+md5sum "${BENCH}.nof198bak"
+
+cd <build>
+cmake --build . --target stress_cluster_bench -j 16
+```
+
+**⇒ 编译纪律：报进度（30–60s）、不接 `tail`/`head`、失败贴前后各 20 行。**
+
+**⇒ 编译成功后验收：**
+
+```bash
+md5sum "$BENCH"                                    # 新值
+strings "$BENCH" | grep -c "MC_NOF_POLL_USE_CV"     # ≥1
+```
+
+## 4. 环境
+
+**⇒ NOF-197 重建的环境应该还在（master `plain_nof197` pid 817848、node4 target 817599、node3 target 649795、10000 keys）。**
+
+```bash
+curl -s <master>:9006/metrics | grep -E "key_count|evicted"
+ss -ltnp | grep -E ':(4457|50056|9006)\b'
+```
+
+| 情况 | 动作 |
+|---|---|
+| 环境在 | 直接测 |
+| **环境又没了** | **停手回报**，不要自行重建（本单不含重建授权） |
+
+**⇒ 不 kill 他人进程（ql 的 mooncake_client）。**
+
+## 5. 四组验证
+
+**公共口径：`MC_STORE_TRANSFER_DIAG=1` + `MC_HIFREQ_LOG_SAMPLE_RATE=0.1` + `MC_NOF_SUBMIT_CHUNK_BYTES=4194304` + `SPDK_URMA_EID_INDEX=1`。**
+
+| 组 | `MC_NOF_POLL_USE_CV` | DIAG | 目的 |
+|---|---|---|---|
+| **A** | **1**（旧 cv 路径） | 开 | 基线：应 ≈67.96，`completion_wait` ≈56.26 |
+| **B** | **0**（v2 原子发布） | 开 | **核心验证** |
+| **C** | 0 | 关 | 看关诊断后的绝对值 |
+| **D** | 1 | 关 | 基线：应 ≈56.17 |
+
+**⇒ 每组读 1 遍（10000 keys），遍间 `sleep 5`。**
+
+**⇒ 记录：bench P50、`read_us` mean+p50、`completion_wait_us` mean、`nof_submit_us`、`nof_prepare_us`、`read_unattributed_us`、breakdown 行数。**
+
+## 6. 判据（**这次是决定性实验**）
+
+**先看 A 组对齐：**
+
+| A 组 `read_us` | 动作 |
+|---|---|
+| **65–72** | ✅ 对齐，继续 |
+| 其他 | ⛔ 停手回报 |
+
+**核心判据 —— B 组 `completion_wait_us`：**
+
+| B 组结果 | 结论 | 动作 |
+|---|---|---|
+| **≤ 50**（比 A 的 56.26 低 ≥6） | ✅ **17.89µs 在通知侧，v2 有效** | 跑完 C/D 后回报 |
+| 50–54 | 部分有效 | 记录实际值 |
+| **≥ 54** | ❌ **通知侧不是瓶颈** | **跑完 C/D 后停手 —— 这个方向彻底结束，不再试第三次** |
+
+**⇒ 同时看 `nof_submit_us` / `nof_prepare_us` / `unattributed` 有没有像 v1 那样反弹（v1 分别 +3.23/+1.44/+2.61）。**
+
+## 7. 回执必答（第一行）
+
+**v1 回退是否成功、v2 `git diff --stat` 是否 +100/−10**；**编译是否成功、新 bench md5**；**环境是否在**；**A/B/C/D 四组 `read_us` 与 `completion_wait_us`**；**B 组 `completion_wait` 是否 ≤50**；有无失败。
+
+## 8. 边界
+
+- **先回退 v1 再应用 v2**，顺序不能错。
+- 只改 `transfer_task.h` 一个文件。
+- **不重启 target/master、不重写数据**（本单不含重建授权）。
+- attach 失败 ⇒ 停手等 ≥25 分钟。
+- 编译报错贴完整错误，不要自己改补丁。
+- 环境保持 null bdev。
+- 产物 `run/nof198_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
