@@ -1,0 +1,266 @@
+diff --git a/mooncake-store/include/transfer_task.h b/mooncake-store/include/transfer_task.h
+index 542a82a..481550a 100644
+--- a/mooncake-store/include/transfer_task.h
++++ b/mooncake-store/include/transfer_task.h
+@@ -142,6 +142,19 @@ inline std::ostream& operator<<(std::ostream& os,
+     }
+ }
+ 
++// Six-timestamp breakdown for the residual inside completion_wait_us
++// ("多等"). Enabled only by MC_NOF_WAIT_BREAKDOWN=1. The worker writes the
++// first three fields before the release gate; the caller writes the rest.
++struct NofWaitBreakdown {
++    int64_t callback_start_ns = 0;
++    int64_t set_completed_enter_ns = 0;
++    int64_t publish_ns = 0;
++    int64_t observe_ns = 0;
++    int64_t get_result_start_ns = 0;
++    int64_t get_result_end_ns = 0;
++    int64_t wait_end_ns = 0;
++};
++
+ /**
+  * @brief Abstract base class for operation state management
+  *
+@@ -191,6 +204,9 @@ class OperationState {
+         return std::nullopt;
+     }
+ 
++    // Optional wait breakdown for SPDK NoF; nullptr for other strategies.
++    virtual NofWaitBreakdown* nof_wait_breakdown() { return nullptr; }
++
+     uint64_t trace_id() const { return trace_id_; }
+ 
+    protected:
+@@ -301,6 +317,24 @@ inline bool NofPollUseCv() {
+     return v;
+ }
+ 
++inline bool NofWaitBreakdownEnabled() {
++    static const bool v = []() -> bool {
++        const char* raw = std::getenv("MC_NOF_WAIT_BREAKDOWN");
++        if (raw == nullptr || *raw == '\0') return false;
++        std::string s(raw);
++        std::transform(s.begin(), s.end(), s.begin(),
++                       [](unsigned char c) { return std::tolower(c); });
++        return s == "1" || s == "true" || s == "yes" || s == "on";
++    }();
++    return v;
++}
++
++inline int64_t NofSteadyNanos() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
+ /**
+  * @brief Operation state for local memcpy transfers
+  */
+@@ -312,7 +346,13 @@ class SpdkNofOperationState : public OperationState {
+ 
+     bool is_completed() override {
+         // Fast path: acquire the TE-style publication gate, no mutex.
+-        if (completion_ready_.load(std::memory_order_acquire)) return true;
++        if (completion_ready_.load(std::memory_order_acquire)) {
++            if (NofWaitBreakdownEnabled() &&
++                wait_breakdown_.observe_ns == 0) {
++                wait_breakdown_.observe_ns = NofSteadyNanos();
++            }
++            return true;
++        }
+         // Fallback for the cv_ A/B mode, where the gate is not published.
+         std::lock_guard<std::mutex> lock(mutex_);
+         return result_.has_value();
+@@ -321,6 +361,10 @@ class SpdkNofOperationState : public OperationState {
+     void set_completed(
+         ErrorCode error_code,
+         std::optional<NofTransferTiming> timing = std::nullopt) {
++        if (NofWaitBreakdownEnabled() &&
++            wait_breakdown_.set_completed_enter_ns == 0) {
++            wait_breakdown_.set_completed_enter_ns = NofSteadyNanos();
++        }
+         {
+             std::lock_guard<std::mutex> lock(mutex_);
+             if (!result_.has_value()) {
+@@ -336,6 +380,9 @@ class SpdkNofOperationState : public OperationState {
+         }
+         // TE-style publication gate: release pairs with the caller's
+         // acquire load and makes result_/timing_storage_ visible.
++        if (NofWaitBreakdownEnabled() && wait_breakdown_.publish_ns == 0) {
++            wait_breakdown_.publish_ns = NofSteadyNanos();
++        }
+         completion_ready_.store(true, std::memory_order_release);
+         // Keep the cv wakeup for the MC_NOF_POLL_USE_CV=1 A/B path.
+         // In default busy-poll mode no one waits: ~20ns.
+@@ -347,6 +394,10 @@ class SpdkNofOperationState : public OperationState {
+         if (NofPollUseCv()) {
+             std::unique_lock<std::mutex> lock(mutex_);
+             cv_.wait(lock, [this] { return result_.has_value(); });
++            if (NofWaitBreakdownEnabled() &&
++                wait_breakdown_.observe_ns == 0) {
++                wait_breakdown_.observe_ns = NofSteadyNanos();
++            }
+             return;
+         }
+         // TE pattern: worker keeps polling hardware; we observe its gate.
+@@ -354,7 +405,13 @@ class SpdkNofOperationState : public OperationState {
+         const auto spin_time = std::chrono::microseconds(NofPollSpinUs());
+         auto spin_until = std::chrono::steady_clock::now() + spin_time;
+         while (true) {
+-            if (completion_ready_.load(std::memory_order_acquire)) return;
++            if (completion_ready_.load(std::memory_order_acquire)) {
++                if (NofWaitBreakdownEnabled() &&
++                    wait_breakdown_.observe_ns == 0) {
++                    wait_breakdown_.observe_ns = NofSteadyNanos();
++                }
++                return;
++            }
+             if (sleep_time.count() > 0 &&
+                 std::chrono::steady_clock::now() >= spin_until) {
+                 std::this_thread::sleep_for(sleep_time);
+@@ -369,6 +426,10 @@ class SpdkNofOperationState : public OperationState {
+ 
+     bool track_timing() const { return track_timing_; }
+ 
++    NofWaitBreakdown* nof_wait_breakdown() override {
++        return &wait_breakdown_;
++    }
++
+     std::optional<NofTransferTiming> nof_timing() const override {
+         // Must observe the release gate first; otherwise timing_storage_
+         // may not be visible yet.
+@@ -391,6 +452,7 @@ class SpdkNofOperationState : public OperationState {
+     // Own cache line: caller spins on this while worker writes result_/
+     // timing_storage_. Avoids the false sharing that cost 16 us in NOF-192.
+     alignas(64) std::atomic<bool> completion_ready_{false};
++    alignas(64) NofWaitBreakdown wait_breakdown_{};
+     bool track_timing_ = false;
+     bool timing_available_ = false;
+     NofTransferTiming timing_storage_{};   // inline POD, no heap allocation
+@@ -503,6 +565,10 @@ class TransferFuture {
+     // Returns per-object NoF phase timings after get()/wait() completes.
+     std::optional<NofTransferTiming> nofTiming() const;
+ 
++    // Wait-breakdown helpers (MC_NOF_WAIT_BREAKDOWN=1).
++    void nofMarkWaitEnd();
++    NofWaitBreakdown nofWaitBreakdown() const;
++
+     /**
+      * @brief Get the transfer strategy used by this operation
+      * @return TransferStrategy enum value
+diff --git a/mooncake-store/src/client_service.cpp b/mooncake-store/src/client_service.cpp
+index 59738be..7a46ae4 100644
+--- a/mooncake-store/src/client_service.cpp
++++ b/mooncake-store/src/client_service.cpp
+@@ -6050,6 +6050,44 @@ ErrorCode Client::TransferData(
+         : std::chrono::steady_clock::time_point{};
+     const ErrorCode transfer_result = future->get();
+     AddReadPhase(&ReadPhaseDiagnostics::wait_us, wait_start);
++    if (NofWaitBreakdownEnabled() &&
++        mooncake::logging::ShouldSampleHiFreqLog(
++            mooncake::logging::CurrentTraceId())) {
++        future->nofMarkWaitEnd();
++        const auto wb = future->nofWaitBreakdown();
++        auto delta_us = [](int64_t begin, int64_t end) -> int64_t {
++            if (begin <= 0 || end <= 0 || end < begin) return -1;
++            return (end - begin) / 1000;
++        };
++        const int64_t cb_prepare_us =
++            delta_us(wb.callback_start_ns, wb.set_completed_enter_ns);
++        const int64_t set_completed_us =
++            delta_us(wb.set_completed_enter_ns, wb.publish_ns);
++        const int64_t publish_to_observe_us =
++            delta_us(wb.publish_ns, wb.observe_ns);
++        const int64_t observe_to_get_result_us =
++            delta_us(wb.observe_ns, wb.get_result_start_ns);
++        const int64_t get_result_us =
++            delta_us(wb.get_result_start_ns, wb.get_result_end_ns);
++        const int64_t after_get_result_us =
++            delta_us(wb.get_result_end_ns, wb.wait_end_ns);
++        const int64_t total_us =
++            delta_us(wb.callback_start_ns, wb.wait_end_ns);
++        MC_LOG(INFO) << "nof_wait_breakdown trace_id="
++                     << mooncake::logging::CurrentTraceId()
++                     << " cb_prepare_us=" << cb_prepare_us
++                     << " set_completed_us=" << set_completed_us
++                     << " publish_to_observe_us=" << publish_to_observe_us
++                     << " observe_to_get_result_us="
++                     << observe_to_get_result_us
++                     << " get_result_us=" << get_result_us
++                     << " after_get_result_us=" << after_get_result_us
++                     << " total_us=" << total_us
++                     << " completion_wait_us="
++                     << (current_read_phases
++                             ? current_read_phases->wait_us
++                             : -1);
++    }
+     if (transfer_result != ErrorCode::OK && failed_endpoints &&
+         (!file_write || transfer_result != ErrorCode::INVALID_WRITE)) {
+         for (const auto& endpoint : vsegment_plan_endpoints) {
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index 5b50817..1ec5248 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -264,6 +264,13 @@ static inline void SpdkNofTaskCompletion(mooncake::SpdkNofTask* task) {
+     // after it is popped, so the queue and callback cannot complete it twice.
+     if (task->remaining_lba == 0 && task->outstanding_sub_io == 0 &&
+         !task->on_chain) {
++        if (task->state && mooncake::NofWaitBreakdownEnabled()) {
++            if (auto* wb = task->state->nof_wait_breakdown()) {
++                if (wb->callback_start_ns == 0) {
++                    wb->callback_start_ns = mooncake::NofSteadyNanos();
++                }
++            }
++        }
+         const uint64_t lane_completion_sequence =
+             task->nof_qos ? ++task->nof_qos->completed_task_sequence : 0;
+         std::optional<mooncake::NofTransferTiming> timing;
+@@ -2241,10 +2248,23 @@ bool TransferFuture::isReady() const { return state_->is_completed(); }
+ 
+ ErrorCode TransferFuture::wait() {
+     [[maybe_unused]] auto trace = RestoreTraceIfMissing(state_->trace_id());
++    const bool wb_enabled = NofWaitBreakdownEnabled();
++    auto* wb = wb_enabled ? state_->nof_wait_breakdown() : nullptr;
+     if (!isReady()) {
+         state_->wait_for_completion();
+     }
+-    return state_->get_result();
++    if (wb && wb->observe_ns == 0) {
++        wb->observe_ns = NofSteadyNanos();
++    }
++    if (wb) {
++        wb->get_result_start_ns = NofSteadyNanos();
++    }
++    const ErrorCode result = state_->get_result();
++    if (wb) {
++        wb->get_result_end_ns = NofSteadyNanos();
++        wb->wait_end_ns = wb->get_result_end_ns;
++    }
++    return result;
+ }
+ 
+ ErrorCode TransferFuture::get() { return wait(); }
+@@ -2253,6 +2273,22 @@ std::optional<NofTransferTiming> TransferFuture::nofTiming() const {
+     return state_->nof_timing();
+ }
+ 
++void TransferFuture::nofMarkWaitEnd() {
++    if (!NofWaitBreakdownEnabled()) {
++        return;
++    }
++    if (auto* wb = state_->nof_wait_breakdown()) {
++        wb->wait_end_ns = NofSteadyNanos();
++    }
++}
++
++NofWaitBreakdown TransferFuture::nofWaitBreakdown() const {
++    if (auto* wb = state_->nof_wait_breakdown()) {
++        return *wb;
++    }
++    return NofWaitBreakdown{};
++}
++
+ TransferStrategy TransferFuture::strategy() const {
+     return state_->get_strategy();
+ }
