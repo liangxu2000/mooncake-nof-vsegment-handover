@@ -10606,6 +10606,121 @@ ps -L -o pid,tid,psr,pcpu,stat,comm -p "$TARGET_PID" | sort -k3 -n
 - 本机源码已是同步版本（Mooncake `aadab95` + SPDK `e12b7cb`），**直接用，不要再问版本**。
 - 产物 `run/nof195_*.txt` 或直接写进第六阶段目录（≤2 个、每个 ≤1MB）。
 
+---
+
+# NOF-196（**应用原子计数轮询补丁 + 重编 + A/B 验证** · 2026-12-03 15:45 派）
+
+## 0. 目标
+
+**验证照搬 TransferEngine 模式的原子计数轮询补丁，能否消除 NoF 的 17.89µs 唤醒延迟。**
+
+**⇒ 预期 `read_us` 从 69.17 降到 50–58。**
+
+**⇒ 这是第六阶段的核心验证单。**
+
+## 1. 补丁与说明
+
+| 文件 | 位置 |
+|---|---|
+| 补丁 | `第六阶段_客户端开销优化/补丁_NoF原子计数轮询_2026-12-03.diff` |
+| 说明 | `第六阶段_客户端开销优化/补丁说明_NoF原子计数轮询_2026-12-03.md` |
+
+**⇒ 补丁是 **LF**，开发侧已验证 `git apply --check` 通过，无需 `--ignore-whitespace`。**
+
+**⇒ 预期 `git diff --stat` = **1 file changed, 81 insertions(+), 2 deletions(-)**。数字对不上 ⇒ 停手回报，不编译。**
+
+## 2. 前置：备份
+
+```bash
+BENCH=<bench 路径>
+md5sum "$BENCH"                                    # 应为 841978a6…（NOF-192 之后那版）
+cp -a "$BENCH" "${BENCH}.nof196bak"
+md5sum "${BENCH}.nof196bak"
+```
+
+**⇒ 备份不成功不许继续。**
+
+**⇒ 注意：当前 bench 是 `841978a6…`（NOF-192 编的带旧自旋补丁的版本），但源码已 `git checkout` 回到干净状态 —— 这两者不匹配，所以这次重编是必须的。**
+
+## 3. 应用 + 重编
+
+```bash
+cd <Mooncake 源码根>
+git status --short                                  # 必须为空
+git apply --check <补丁>
+git apply <补丁>
+git diff --stat                                     # 必须 +81/-2
+
+cd <build>
+cmake --build . --target stress_cluster_bench -j 16
+```
+
+**⇒ 编译要求（沿用 NOF-192 的纪律）：**
+
+- 后台或分段执行，**每 30–60 秒报一次进度**
+- **不接 `tail`/`head`**（会缓冲，全程无回显）
+- 失败贴**前后各 20 行**错误
+
+**⇒ 编译成功后：**
+
+```bash
+md5sum "$BENCH"                                    # 新值，应 ≠ 841978a6
+strings "$BENCH" | grep -c "MC_NOF_POLL_USE_CV"     # 必须 ≥ 1（确认编入）
+```
+
+## 4. A/B 验证（**四组**）
+
+**环境：null bdev、plain master、10000 keys、不重写数据。**
+
+**公共口径：`MC_STORE_TRANSFER_DIAG=1` + `MC_HIFREQ_LOG_SAMPLE_RATE=0.1` + `MC_NOF_SUBMIT_CHUNK_BYTES=4194304` + `SPDK_URMA_EID_INDEX=1`。**
+
+**不设：** `SPDK_URMA_TRACE` / `MC_NOF_SLOW_TRACE_THRESHOLD_US` / `SPDK_URMA_STAGE_TRACE_US`。
+
+| 组 | `MC_NOF_POLL_USE_CV` | `MC_NOF_POLL_SLEEP_US` | 目的 |
+|---|---|---|---|
+| **A** | **`1`**（旧 cv 路径） | — | 基线校验：应与 69.17 对上（±3） |
+| **B** | 不设（=0） | **不设（=0，纯忙等）** | **核心验证** |
+| **C** | 不设 | `10` | 忙等+退避，看 CPU/延迟权衡 |
+| **D** | 不设（=0） | 不设 | **同时关 diag**（`MC_STORE_TRANSFER_DIAG` 不设），看绝对基线 |
+
+**⇒ 每组读 1 遍（10000 keys），遍间 `sleep 5`。**
+
+**⇒ 记录：bench P50/Avg、`read_us` mean+p50、`completion_wait_us` mean、`nof_submit_us`、`nof_prepare_us`、`read_unattributed_us`、breakdown 行数。**
+
+## 5. 判据（**按顺序判断**）
+
+**第一步：A 组是否对齐**
+
+| A 组 `read_us` | 动作 |
+|---|---|
+| **66–72** | ✅ 基线对齐，继续看 B |
+| 其他 | ⛔ **停手回报** —— 说明补丁动了别的东西 |
+
+**第二步：B 组**
+
+| B 组 `read_us` | 结论 |
+|---|---|
+| **≤ 58** | ✅ **成功！17.89µs 唤醒开销被消除** |
+| 58–68 | 部分有效，记录实际值 |
+| **≥ 68 或比 A 慢** | ❌ **失败** —— 停手回报，附 `completion_wait_us` |
+
+**⇒ C/D 组无论 B 结果如何都跑（D 组给绝对基线）。**
+
+## 6. 回执必答（第一行）
+
+**bench md5（新）+ 备份是否成功**；**`git diff --stat` 是否 +81/−2**；**编译是否成功、`strings` 是否命中**；**A/B/C/D 四组 `read_us` 与 `completion_wait_us`**；**A 是否对齐 69.17**；**B 是否 ≤58**；有无失败。
+
+## 7. 边界
+
+- **改码前必须备份 bench**；失败可 `cp -a` 回退 + `git checkout` 源码。
+- **只改 `transfer_task.h` 一个文件**；`+81/−2` 对不上就停手。
+- **不重启 target**（补丁只影响客户端）。
+- **不重写数据**（10000 keys 还在）。
+- **attach 失败 ⇒ 停手等 ≥25 分钟**。
+- 编译报错贴完整错误，不要自己改补丁。
+- 环境保持 null bdev。
+- 产物 `run/nof196_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
