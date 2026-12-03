@@ -11200,6 +11200,125 @@ ss -ltnp | grep -E ':(4457|50056|9006)\b'
 - 环境保持 null bdev。
 - 产物 `run/nof199_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-200（**应用 v2.2（修正语法错误）+ 重编 + 四组验证** · 2026-12-03 17:06 派）
+
+## 0. 一句话
+
+**v2 机制已验证成功（`completion_wait` 49.26 ≤ 50）。v2.1 因我把 `notify_all` 加大括号外编译失败。v2.2 修正位置，这一单跑完拿同 bench 基线。**
+
+## 1. 材料
+
+| 文件 | 位置 |
+|---|---|
+| 补丁 | `第六阶段_客户端开销优化/补丁_NoF原子发布_v2.2_2026-12-03.diff` |
+| 说明 | `第六阶段_客户端开销优化/补丁说明_NoF原子发布_v2.2_2026-12-03.md` |
+
+**⇒ LF 补丁，`git apply --check` 已通过。**
+
+**⇒ 预期 `git diff --stat` = **1 file changed, 101 insertions(+), 9 deletions(-)**（**注意：不是 v2.1 的 +102/−10**）。**
+
+## 2. ⚠️ 前置：先回退 v2.1
+
+**测试机当前是 v2.1（+102/−10，编译不过）。v2.2 基于干净源码生成。**
+
+```bash
+cd <Mooncake 源码根>
+git checkout -- mooncake-store/include/transfer_task.h
+git status --short                                  # 必须为空
+
+git apply --check <v2.2 补丁>
+git apply <v2.2 补丁>
+git diff --stat                                     # 必须 +101/-9
+```
+
+**⇒ 编译前肉眼确认 `notify_all` 位置（这是 v2.1 出错的地方）：**
+
+```bash
+sed -n '336,346p' mooncake-store/include/transfer_task.h
+```
+
+**必须看到：**
+
+```
+        completion_ready_.store(true, std::memory_order_release);
+        // Keep the cv wakeup ...
+        cv_.notify_all();
+    }                          ← } 在 notify_all 之后
+```
+
+**⇒ 若 `cv_.notify_all()` 出现在 `}` 之后 ⇒ 停手回报。**
+
+## 3. 备份 + 重编
+
+```bash
+BENCH=<bench 路径>
+cp -a "$BENCH" "${BENCH}.nof200bak"                # 备份 v2 bench（133c8d87…）
+
+cd <build>
+cmake --build . --target stress_cluster_bench -j 16
+```
+
+**⇒ 编译纪律：报进度（30–60s）、不接 `tail`/`head`、失败贴前后各 20 行。**
+
+**⇒ 验收：新 md5 ≠ `133c8d87…`；`strings | grep -c MC_NOF_POLL_USE_CV` ≥ 1。**
+
+## 4. 环境
+
+**⇒ NOF-197/198/199 的环境应该还在（master `plain_nof197`、node4 target 817599、node3 target 649795、10000 keys）。**
+
+```bash
+curl -s <master>:9006/metrics | grep -E "key_count|evicted"
+ss -ltnp | grep -E ':(4457|50056|9006)\b'
+```
+
+| 情况 | 动作 |
+|---|---|
+| 环境在 | 直接测 |
+| 环境又没了 | **停手回报**，本单不含重建授权 |
+
+**⇒ 不 kill 他人进程（ql 的 mooncake_client）。**
+
+## 5. 四组验证
+
+**公共口径：`MC_STORE_TRANSFER_DIAG=1` + `MC_HIFREQ_LOG_SAMPLE_RATE=0.1` + `MC_NOF_SUBMIT_CHUNK_BYTES=4194304` + `SPDK_URMA_EID_INDEX=1`。**
+
+| 组 | `MC_NOF_POLL_USE_CV` | DIAG | 目的 |
+|---|---|---|---|
+| **A** | **1** | 开 | **修死等验证**：应 rc=0，≈68/56 |
+| **B** | 0 | 开 | 复现 v2：≈62.38/49.26 |
+| **C** | 0 | 关 | 复现：≈51.70 |
+| **D** | **1** | 关 | **修死等验证**：应 rc=0，≈56 |
+
+**⇒ 每组读 1 遍（10000 keys），遍间 `sleep 5`，超时 300s。**
+
+**⇒ 任一组 rc=124 ⇒ 立即停手回报，附内核栈。**
+
+**⇒ 记录：bench P50、`read_us` mean+p50、`completion_wait_us` mean、`nof_submit_us`、`nof_prepare_us`、`read_unattributed_us`、breakdown 行数。**
+
+## 6. 判据
+
+**一、A/D 不再死等：** 都 rc=0 ⇒ 修复成功；任一 rc=124 ⇒ 停手。
+
+**二、B 组复现：** `completion_wait ≤ 52` ⇒ 复现 v2（49.26）。
+
+**三、A vs B 同 bench 差值：** 给出干净的补丁收益（CV − 忙等）。
+
+## 7. 回执必答（第一行）
+
+**v2.1 回退、v2.2 `+101/−9` 是否命中、`notify_all` 是否在 `}` 之前**；**编译是否成功、新 bench md5**；**A/B/C/D 四组 rc 与 `read_us`/`completion_wait_us`**；**A/D 是否不再死等**；**A vs B 差值**；有无失败。
+
+## 8. 边界
+
+- **先回退 v2.1 再应用 v2.2**。
+- 只改 `transfer_task.h` 一个文件。
+- **不重启 target/master、不重写数据**（本单不含重建授权）。
+- attach 失败 ⇒ 停手等 ≥25 分钟。
+- 编译报错贴完整错误，**不要自己改补丁**。
+- 环境保持 null bdev。
+- 产物 `run/nof200_*.txt`（≤3 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
