@@ -10507,6 +10507,105 @@ ps -L -o pid,tid,psr,pcpu,stat,comm -p "$TARGET_PID" | sort -k3 -n
 - 环境保持 null bdev。
 - 产物 `run/nof194_*.txt`（≤3 个、每个 ≤1MB）。
 
+---
+
+# NOF-195（**评估：把 TransferEngine 的 busy-polling 等待框架移植到 NoF** · 2026-12-03 15:26 派）
+
+## 0. 背景（**用户与同事讨论的方向**）
+
+**第六阶段目标：降客户端 31.41µs，当前聚焦第二次唤醒 17.89µs。**
+
+**关键发现（开发侧已用同步源码核对）：**
+
+| 路径 | 完成等待方式 | 唤醒延迟 |
+|---|---|---|
+| **DRAM segment（TransferEngine）** | **业务线程 busy polling**（`#else` 分支，宏默认未定义） | **无** |
+| **NoF segment（我们测的）** | **业务线程 `cv_.wait()` + worker `notify_all()`** | **17.89µs** |
+
+**⇒ 而 `USE_EVENT_DRIVEN_COMPLETION` 宏全仓只有 `#ifdef/#ifndef`，没有任何地方 `#define` ⇒ 实际走 busy polling。**
+
+**⇒ `MC_STORE_UB_POLL_SPIN_US` 默认 50、`MC_STORE_UB_POLL_SLEEP_US` 默认 0（注释明写 "Latency-sensitive Store reads busy poll by default"）。**
+
+**⇒ 用户方向：把 DRAM 侧这套成熟实现移植到 NoF，而不是自己发明自旋（NOF-192 的自旋补丁已失败 +16µs）。**
+
+## 1. 本单只做评估，不改码、不跑测试
+
+**交付一份移植方案，回答：改哪些函数、多少行、风险在哪、能省多少。**
+
+## 2. 要读透的代码（**逐项贴原文 + 行号**）
+
+### 2.1 TransferEngine 的等待框架
+
+| 位置 | 要读什么 |
+|---|---|
+| `transfer_task.cpp:2118-2220` | `TransferEngineOperationState::wait_for_completion()` 的**两个分支全文** |
+| `transfer_task.cpp:2012-2060` | `check_task_status()` 全文：它怎么查完成、怎么改 `result_` |
+| `transfer_task.cpp:45-72` | `ReadUbPollDelayUs` / `UbPollSpinUs` / `UbPollSleepUs` 全文 |
+| `transfer_task.cpp` | `is_completed()` 与 `set_result_internal()` 的内存序（`atomic` / `mutex`） |
+
+### 2.2 NoF 侧对应的代码
+
+| 位置 | 要读什么 |
+|---|---|
+| `transfer_task.h:251-345` | `SpdkNofOperationState` 全文（`is_completed` / `set_completed` / `wait_for_completion`） |
+| `transfer_task.cpp:2242-2250` | `TransferFuture::wait()` |
+| `transfer_task.cpp:485-600` | `nvmf_io_complete()`：完成怎么写回 `OperationState` |
+
+### 2.3 确认 DRAM 与 NoF 的状态更新差异
+
+**⇒ 关键问题：TransferEngine 的 `check_task_status()` 是**业务线程主动查底层状态**；NoF 的完成是**worker 线程 `set_completed` 写 `result_`**。**
+
+**⇒ 所以移植有两种形态：**
+
+| 形态 | 做法 | 能否直接搬 |
+|---|---|---|
+| **A** | 业务线程 busy poll `result_.has_value()`（只等，不推动完成） | 需确认 worker 是否一直在 poll completion |
+| **B** | 业务线程自己 poll completion（真正推动完成，去掉 worker） | 改动大，但彻底 |
+
+**⇒ 要明确回答：A 形态能不能用？前提是 worker 有没有在持续 poll。**
+
+## 3. 要交付的内容
+
+### 3.1 移植方案对比表
+
+| 方案 | 改动文件 | 改动量 | 预期收益 | 风险 |
+|---|---|---|---|---|
+| A：照搬 busy poll 等待 | | | | |
+| B：业务线程自 poll completion | | | | |
+| C：沿用 cv_ 但加混合等待（先 spin 再睡） | | | | |
+
+**⇒ 三种都要给，不要只给一个。**
+
+### 3.2 关键代码差异清单
+
+**⇒ 逐条列出：TransferEngine 有、NoF 没有的机制：**
+
+| 机制 | TransferEngine | NoF |
+|---|---|---|
+| 完成状态可见性 | `atomic is_finished` + mutex | `result_` + mutex |
+| 主动状态检查 | `check_task_status()` | ??? |
+| spin/sleep 退避 | `MC_STORE_UB_POLL_*` | ??? |
+| 超时保护 | 60s | ??? |
+| 批量完成聚合 | 等整个 batch | 每个 child 独立 |
+
+### 3.3 推荐与理由
+
+**⇒ 给出你推荐哪一种，以及为什么。**
+
+**⇒ 特别要回答：为什么 NOF-192 的自旋补丁失败（+16µs），而 TransferEngine 的 busy polling 能用？两者的本质区别是什么？**
+
+**⇒ 如果本质区别只是「TransferEngine 的 busy poll 有 check_task_status 做实际工作，不是空转」，那就要明确：NoF 侧有没有类似的「实际工作」可做。**
+
+## 4. 回执必答（第一行）
+
+**DRAM 是否确实走 TransferEngine**；**`USE_EVENT_DRIVEN_COMPLETION` 是否真未定义**；**三种方案各自的改动量与收益**；**推荐方案**；**NOF-192 自旋失败 vs TransferEngine busy poll 成功的本质区别**。
+
+## 5. 边界
+
+- **纯读代码 + 出方案**，不改码、不编译、不跑测试、不动环境。
+- 本机源码已是同步版本（Mooncake `aadab95` + SPDK `e12b7cb`），**直接用，不要再问版本**。
+- 产物 `run/nof195_*.txt` 或直接写进第六阶段目录（≤2 个、每个 ≤1MB）。
+
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
 > **【2026-11-24 17:08 开发侧裁决 · 优先级高于本单任务书】**
