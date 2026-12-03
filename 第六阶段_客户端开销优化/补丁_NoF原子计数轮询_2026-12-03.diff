@@ -1,0 +1,126 @@
+diff --git a/mooncake-store/include/transfer_task.h b/mooncake-store/include/transfer_task.h
+index 2706c7d..ea79e86 100644
+--- a/mooncake-store/include/transfer_task.h
++++ b/mooncake-store/include/transfer_task.h
+@@ -4,6 +4,7 @@
+ #include <chrono>
+ #include <condition_variable>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <memory>
+@@ -245,6 +246,56 @@ class MemcpyOperationState : public OperationState {
+     }
+ };
+ 
++// ---------------------------------------------------------------------------
++// NoF completion polling (mirrors TransferEngine's default busy-poll path).
++//
++// TransferEngine on DRAM does NOT pay a futex wakeup: its worker updates an
++// atomic slice counter and the caller busy-polls that counter. NoF used to
++// block on cv_.wait() and get woken by cv_.notify_all(), which costs ~17.9 us.
++// This keeps the worker + qpair ownership unchanged (SPDK qpairs are not
++// thread-safe) and only replaces the waiter side with the same pattern.
++//
++// Tunables (same semantics as MC_STORE_UB_POLL_SPIN_US / _SLEEP_US):
++//   MC_NOF_POLL_SPIN_US   default 50   — busy-spin window
++//   MC_NOF_POLL_SLEEP_US  default 0    — 0 = pure busy poll (lowest latency)
++// Set MC_NOF_POLL_USE_CV=1 to restore the old cv_.wait() path (A/B comparison).
++// ---------------------------------------------------------------------------
++inline int64_t NofPollSpinUs() {
++    static const int64_t v = []() -> int64_t {
++        const char* raw = std::getenv("MC_NOF_POLL_SPIN_US");
++        if (raw == nullptr || *raw == '\0') return 50;
++        char* end = nullptr;
++        const long parsed = std::strtol(raw, &end, 10);
++        if (end == raw || parsed < 0) return 50;
++        return static_cast<int64_t>(parsed);
++    }();
++    return v;
++}
++
++inline int64_t NofPollSleepUs() {
++    static const int64_t v = []() -> int64_t {
++        const char* raw = std::getenv("MC_NOF_POLL_SLEEP_US");
++        if (raw == nullptr || *raw == '\0') return 0;
++        char* end = nullptr;
++        const long parsed = std::strtol(raw, &end, 10);
++        if (end == raw || parsed < 0) return 0;
++        return static_cast<int64_t>(parsed);
++    }();
++    return v;
++}
++
++inline bool NofPollUseCv() {
++    static const bool v = []() -> bool {
++        const char* raw = std::getenv("MC_NOF_POLL_USE_CV");
++        if (raw == nullptr || *raw == '\0') return false;
++        std::string s(raw);
++        std::transform(s.begin(), s.end(), s.begin(),
++                       [](unsigned char c) { return std::tolower(c); });
++        return s == "1" || s == "true" || s == "yes" || s == "on";
++    }();
++    return v;
++}
++
+ /**
+  * @brief Operation state for local memcpy transfers
+  */
+@@ -255,6 +306,9 @@ class SpdkNofOperationState : public OperationState {
+         : OperationState(trace_id), track_timing_(track_timing) {}
+ 
+     bool is_completed() override {
++        // Fast path: lock-free read of the worker-published completion flag.
++        if (completion_ready_.load(std::memory_order_acquire)) return true;
++        // Fallback for the cv_ A/B mode, where the flag is not published.
+         std::lock_guard<std::mutex> lock(mutex_);
+         return result_.has_value();
+     }
+@@ -272,12 +326,34 @@ class SpdkNofOperationState : public OperationState {
+             }
+             result_.emplace(error_code);
+         }
++        // Publish completion AFTER result_ is fully written (release pairs
++        // with the waiter's acquire load). Own cache line avoids false
++        // sharing with result_/mutex_ while the waiter spins.
++        completion_ready_.store(true, std::memory_order_release);
+         cv_.notify_all();
+     }
+ 
+     void wait_for_completion() override {
+-        std::unique_lock<std::mutex> lock(mutex_);
+-        cv_.wait(lock, [this] { return result_.has_value(); });
++        // A/B knob: restore the old cv_ path with MC_NOF_POLL_USE_CV=1.
++        if (NofPollUseCv()) {
++            std::unique_lock<std::mutex> lock(mutex_);
++            cv_.wait(lock, [this] { return result_.has_value(); });
++            return;
++        }
++
++        // Same pattern as TransferEngineOperationState::wait_for_completion():
++        // worker keeps polling the hardware; we only observe its atomic flag.
++        const auto sleep_time = std::chrono::microseconds(NofPollSleepUs());
++        const auto spin_time = std::chrono::microseconds(NofPollSpinUs());
++        auto spin_until = std::chrono::steady_clock::now() + spin_time;
++        while (true) {
++            if (completion_ready_.load(std::memory_order_acquire)) return;
++            if (sleep_time.count() > 0 &&
++                std::chrono::steady_clock::now() >= spin_until) {
++                std::this_thread::sleep_for(sleep_time);
++                spin_until = std::chrono::steady_clock::now() + spin_time;
++            }
++        }
+     }
+ 
+     TransferStrategy get_strategy() const override {
+@@ -300,6 +376,9 @@ class SpdkNofOperationState : public OperationState {
+     }
+ 
+    private:
++    // Own cache line: the waiter spins on this while the worker writes
++    // result_/timing_. Sharing a line caused a 16 us regression in NOF-192.
++    alignas(64) std::atomic<bool> completion_ready_{false};
+     bool track_timing_ = false;
+     std::unique_ptr<NofTransferTiming> timing_;
+     std::chrono::steady_clock::time_point completed_at_{};
