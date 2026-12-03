@@ -10608,7 +10608,140 @@ ps -L -o pid,tid,psr,pcpu,stat,comm -p "$TARGET_PID" | sort -k3 -n
 
 ---
 
+
+---
+
+# NOF-197（**重建环境 + 直接跑原子计数轮询的 A/B/C/D** · 2026-12-03 16:07 派）
+
+## 0. 一句话
+
+**补丁已经编好（bench `c5abfc97…`，三个开关 strings 全命中），只差环境。这一单把环境搭起来，跑完四组对比，回答「17.89µs 能不能消掉」。**
+
+## 1. 不做什么
+
+| 项 | 状态 |
+|---|---|
+| **补丁** | **已应用，源码 `M`（+81/−2），不要动、不要 checkout** |
+| **bench** | **已是 `c5abfc97…`，不要重编、不要替换** |
+| 备份 | `.nof196bak` 保留，不要删 |
+
+## 2. 端口冲突检查（**先做**）
+
+**⇒ node4 上现在有他人进程（ql 的 `mooncake_client`）。**
+
+```bash
+ss -ltnp | grep -E ':(4457|50056|9006|8086|2379)\b'
+ps -ef | grep mooncake_client | grep -v grep
+```
+
+| 情况 | 动作 |
+|---|---|
+| 四个端口都空 | 直接按原参数起 |
+| **任一端口被 ql 占用** | **不要动他的进程**；停手回报，给出占用情况 |
+
+**⇒ 绝对不许 kill 他人进程。**
+
+## 3. 重建环境（授权）
+
+| 步 | 操作 | 注意 |
+|---|---|---|
+| 1 | **node4 target 以 `-Z` 重启**（Null0 1 TiB） | `-Z` 不能带 `-d`/`-R` |
+| 2 | **`sleep 70`**，失败每 30s 重试最多 3 次 | 实测窗口 26–65s |
+| 3 | 核验 nsid 1 / `Null0` / 4457 监听 | — |
+| 4 | **起 master**：`--cluster_id=plain_nof197 --rpc_port=50056 --enable_ha=false --enable_oplog=false` | **不带 vsegment 参数**；不依赖 etcd |
+| 5 | 核 `nof_segment_total_capacity_bytes` ≠ 0 | 为 0 ⇒ master 起早了 |
+| 6 | `nof_register` 两 target 各 1 段（各 512 GiB） | node3 target pid 649795 仍存活，直接注册 |
+| 7 | 写 **`--num_keys=5000`**（plain 按段计 ⇒ 2 段 = 10000 keys） | — |
+| 8 | 核 `master_key_count == 10000`、`evicted == 0` | — |
+
+## 4. 四组验证（**直接用编好的 bench**）
+
+**公共口径：**
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+# 不设 SPDK_URMA_TRACE / MC_NOF_SLOW_TRACE_THRESHOLD_US / SPDK_URMA_STAGE_TRACE_US
+```
+
+| 组 | `MC_NOF_POLL_USE_CV` | `MC_NOF_POLL_SLEEP_US` | 目的 |
+|---|---|---|---|
+| **A** | **`1`**（旧 cv 路径） | — | 基线校验：须对齐 69.17（±3） |
+| **B** | 不设（=0） | **不设（=0，纯忙等）** | **核心验证** |
+| **C** | 不设 | `10` | 忙等+退避 |
+| **D** | 不设 | 不设 | **同时关 diag**（`MC_STORE_TRANSFER_DIAG` 也设 0/不设），绝对基线 |
+
+**⇒ 每组读 1 遍（10000 keys），遍间 `sleep 5`，独立进程。**
+
+**⇒ 记录 bench P50/Avg、`read_us` mean+p50、`completion_wait_us` mean、`nof_submit_us` 等 phase 四段、breakdown 行数。**
+
+## 5. 判据
+
+**先看 A：**
+
+| A 组 `read_us` | 动作 |
+|---|---|
+| **66–72** | ✅ 对齐，继续 B/C/D |
+| 其他 | ⛔ 停手回报 |
+
+**再看 B：**
+
+| B 组 `read_us` | 结论 |
+|---|---|
+| **≤ 58** | ✅ **成功，17.89µs 消除** |
+| 58–68 | 部分有效 |
+| **≥ 68 或比 A 慢** | ❌ 失败，停手回报（附 `completion_wait_us`） |
+
+## 6. 回执必答（第一行）
+
+**端口检查结果（是否被 ql 占用）**；**环境重建结果**；**A/B/C/D 四组 `read_us` 与 `completion_wait_us`**；**A 是否对齐 69.17**；**B 是否 ≤58**；有无失败。
+
+## 7. 边界
+
+- **不动补丁、不重编、不回退 bench。**
+- **不 kill 他人进程**；端口被占就停手回报。
+- attach 失败 ⇒ 停手等 ≥25 分钟。
+- 环境保持 null bdev。
+- 产物 `run/nof197_*.txt`（≤3 个、每个 ≤1MB）。
 # NOF-196（**应用原子计数轮询补丁 + 重编 + A/B 验证** · 2026-12-03 15:45 派）
+
+> **【2026-12-03 16:06 裁决 · 补丁链路全部通过 · 环境第二次被停 · 授权重建】** 
+>
+> ### 1. 补丁链路已验证到编译产物（全部通过）
+>
+> | 项 | 结果 |
+> |---|---|
+> | bench 备份 | ✅ `.nof196bak`，md5 `bb4a07a3…` |
+> | 补丁 | ✅ **LF、`+81/−2` 精确命中** |
+> | 重编 | ✅ **RC=0、2m51s、无真实 error** |
+> | 新 bench | **`c5abfc97…`** |
+> | `strings` 命中 | ✅ `MC_NOF_POLL_USE_CV` / `_SLEEP_US` / `_SPIN_US` 三个全中 |
+> | 旧自旋符号 | ✅ `MC_NOF_WAIT_SPIN_ROUNDS` = 0（已彻底清除） |
+>
+> **⇒ 补丁成果完整保留：源码仍是 `M`（+81/−2）、bench 仍是 `c5abfc97…`，不要回退。**
+>
+> ### 2. 环境第二次被停（**这是环境问题，不是补丁问题**）
+>
+> | 事实 | 说明 |
+> |---|---|
+> | node4 master / metadata(8086) / target(4457) | **全部不在** |
+> | master 日志末行 | `2026-12-02 22:45:37`，且**无 `Shutdown signal received`** ⇒ 被直接终止 |
+> | node3 target | pid 649795 仍存活 |
+> | **node4 有他人进程** | ql 的 `/home/ql/Mooncake/build-all/.../mooncake_client` 在跑 |
+> | **新旧 bench 空白对照** | **报错行完全一致** ⇒ 与补丁无关 |
+>
+> **⇒ 用户曾说 node2/3/4 独占，但现在 node4 上确实有 ql 的进程 —— 需在重建时避开端口冲突。**
+>
+> ### 3. 决策：授权完整重建 + 直接跑 A/B/C/D
+>
+> **⇒ 不回退补丁、不重新编译**（成果已就绪）。
+> **⇒ 授权动作等同 NOF-193：起 node4 target（`-Z`）、起 master、注册两段、写 10000 keys。**
+> **⇒ 重建后直接跑 §4 四组，不必再回来问。**
+>
+> **⇒ 若 ql 的进程占用了我们的端口（50056/9006/8086/4457），先只读确认，不要动他的进程；换端口或回报，由开发侧决定。**
 
 ## 0. 目标
 
