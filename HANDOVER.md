@@ -105,7 +105,8 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**无 —— NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
+- 当前任务：**NOF-204（补 roundtrip 层 · trace 口径 · 只读 · 2026-12-03 19:27 派）**。开 `SPDK_URMA_STAGE_TRACE_US=1`，CV vs v2.2 忙等各 3 遍交替，从 `URMA_SLOW_IO` 取 `roundtrip`，回填「多等 = completion_wait − roundtrip」；不改码/不重编/不重建/不写数据。
+- 历史：**NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
 - **【2026-12-03 18:58 更正 · 「~11µs 诊断采集税」撤回】** NOF-197/200/202 中「约 11µs 是诊断采集税」的绝对分解**撤回**：该值由两次独立运行相减（开 DIAG 67.96 − 关 DIAG 56.17）得到，而关 DIAG 五次实测跨 **56.78–70.27µs（spread 13.49µs）**，差值不能归因于诊断；**同口径配对得到的 6.49µs 不受影响**。今后只报同口径配对差值，不再报「诊断税」绝对数；若需真实绝对基线，另立同会话配对单。
 - 历史：**NOF-167（验证客户端能否读写 nsid ≠ 1 的 namespace · 完全隔离 · 2026-12-01 11:56 派）**。这是「去 RAID 化：一盤一 PSegment、member_count=11」方案的**唯一前置条件**——若客户端固定用 nsid=1，后面 8 块/11 块实验全部作废。做法：node3 上起**临时 target（独立 shm-id=2、端口 4459、NQN `nqn.2026-12.test:nof167`）+ 内存盘 `bdev_malloc`**，先只挂 nsid=2（A 段最小验证），通过后再加 nsid=1 看两 ns 的 IO 分布（B 段）。**用户 11:55 明确：不得影响现有环境，两个方案以后都要测**——严禁碰 target A（PID 3329243）、master `plain_nof135p`（2509048/2509051）、RAID0、源码。
@@ -11862,6 +11863,101 @@ read_us __ (100%)
 - 不 kill 他人进程；端口被占则停手。
 - attach 失败 ⇒ 停手等 ≥25 分钟再试，不反复重试。
 - 产物 `run/nof203_*.txt`（≤3 个、每个 ≤1MB）与 `run/nof203_pairs.csv`；原始日志留在测试机，不必回传。
+
+---
+
+# NOF-204（**补 roundtrip 层：trace 口径 CV vs v2.2 忙等** · 只读 · 2026-12-03 19:27 派）
+
+## 0. 一句话
+
+**NOF-203 按授权口径没开 trace，所以 `URMA_SLOW_IO` 为 0、`roundtrip` 缺失。这一单只补这一层：开 `SPDK_URMA_STAGE_TRACE_US=1`，CV 与 v2.2 忙等各 3 遍交替，从 `URMA_SLOW_IO` 取 `roundtrip`，把「多等 = completion_wait − roundtrip」回填到同一棵树里。**
+
+## 1. 前置状态（先核，缺一停手）
+
+| 项 | 期望 |
+|---|---|
+| master | `plain_nof197`，`key_count=10000`、`evicted=0`，50056/9006/8086 在 |
+| target | node4 817599、node3 649795，4457 在，null bdev |
+| bench | `2cea4593…`（v2.2）；源码 v2.2（+101/−9） |
+| 数据 | 10,000 keys；不重写 |
+
+**⇒ 环境不在 ⇒ 停手回报；本单不含重建授权。不 kill 他人进程。**
+
+## 2. 先做一次 trace 探针（不写数据）
+
+用下面 env 跑 **1 遍 CV**，只确认两件事：
+
+1. `URMA_SLOW_IO` 行数 > 0；
+2. 该行确实含 `roundtrip` 字段（打印 1 条完整原始行）。
+
+**⇒ 若 `URMA_SLOW_IO` 仍为 0：只允许再试 1 次，追加 `SPDK_URMA_TRACE=1`；仍为 0 ⇒ 停手回报，不自行改码。**
+
+## 3. 公共口径（两臂完全一致）
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+export SPDK_URMA_STAGE_TRACE_US=1        # ← 本单新增：roundtrip 来源
+# 不设 MC_NOF_SLOW_TRACE_THRESHOLD_US / SPDK_URMA_STAGE_TARGET_SINK
+```
+
+**⇒ 这是 trace 口径，`read_us` 绝对值会比 NOF-203 的 DIAG-only 口径高；两臂同开，只在本单内部比较。**
+
+## 4. 测试矩阵（2 配置 × 3 遍 = 6 次读）
+
+| 组 | `MC_NOF_POLL_USE_CV` | 遍数 |
+|---|---|---|
+| CV（旧路径） | **1** | 3 |
+| 忙等（v2.2） | 不设（=0） | 3 |
+
+**⇒ 严格交替：CV1 → BUSY1 → CV2 → BUSY2 → CV3 → BUSY3。**
+
+**⇒ 每遍读 1 次 10,000 keys，遍间 `sleep 5`，独立进程，超时 600s。**
+
+## 5. 每遍记录
+
+| 字段 | 来源 |
+|---|---|
+| `read_us` | `get_into_breakdown`，mean + p50 |
+| `completion_wait_us` | `get_into_breakdown`，mean |
+| **`roundtrip`** | **`URMA_SLOW_IO`，mean + p50；必须给计数 n** |
+| **多等** | **`completion_wait_us − roundtrip`，逐遍算** |
+| `read_unattributed_us` / `nof_submit_us` / `nof_prepare_us` | `get_into_breakdown`，mean |
+| `URMA_SLOW_IO` 行数 | 每遍 |
+| breakdown 行数 / `Total queries` / `failed` | 每遍 |
+
+## 6. 输出
+
+**两棵树（CV / 忙等），格式与 NOF-203 相同，但 `roundtrip` 与「多等」必须填上；另给两臂 `roundtrip` 的 3 遍值 + 中位 + spread，以及 `多等` 的配对差。**
+
+**⇒ 历史 38.72 / 17.89 只作参照，不做跨口径相减。**
+
+## 7. 判据
+
+1. **必须拿到 roundtrip**：`URMA_SLOW_IO` 行数 > 0，两臂各 3 遍 `roundtrip` 可算中位；拿不到 ⇒ 停手回报。
+2. **两臂 roundtrip 差 ≤2µs** ⇒ 符合「补丁不动传输层」；若 >2µs，如实上报，不强行归因。
+3. **多等**：忙等臂应低于 CV 臂；给出配对差中位与方向个数。
+4. **覆盖检查**：若 `URMA_SLOW_IO` 行数 <5,000（10k keys 的半数），标注 trace 覆盖不足，roundtrip 仅供参考。
+
+## 8. 回执必答（第一行）
+
+- 探针是否拿到 `URMA_SLOW_IO`、是否有 `roundtrip` 字段；是否追加过 `SPDK_URMA_TRACE=1`。
+- 6 次是否全 rc=0 / failed=0。
+- 两臂各 3 遍 `roundtrip` + 中位 + spread；`URMA_SLOW_IO` 行数。
+- 两棵树（含 roundtrip / 多等）。
+- 多等的配对差（3 对 + 中位 + 方向个数）。
+- 两臂 roundtrip 差是否 ≤2µs。
+- 有无失败/日志爆量/覆盖不足。
+
+## 9. 边界
+
+- 只读；不改码、不重编、不重建、不重写数据；不重启 target/master/etcd。
+- 不 kill 他人进程；端口被占则停手。
+- trace 日志可能较大：原始日志留测试机，回传只给汇总；产物 `run/nof204_*.txt`（≤3 个、每个 ≤1MB）与 `run/nof204_roundtrip.csv`。
+- attach 失败 ⇒ 停手等 ≥25 分钟再试，不反复重试。
 
 ---
 
