@@ -105,7 +105,8 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**无 —— NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
+- 当前任务：**NOF-203（补丁后五段拆解复测 · 只读 · 2026-12-03 19:12 派）**。同一 4 MiB plain E1 口径（`MC_STORE_TRANSFER_DIAG=1` + `MC_HIFREQ_LOG_SAMPLE_RATE=0.1`、null bdev、10,000 keys、bench `2cea4593` v2.2），**CV vs v2.2 忙等各 5 遍严格交替**，输出与 NOF-187 S1 同结构的五段表：`read_us / completion_wait_us / roundtrip / 多等 / read_unattributed_us / nof_submit_us / nof_prepare_us`，回答「补丁后这棵树变成什么样」。不改码、不重编、不重建、不写数据。
+- 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
 - **【2026-12-03 18:58 更正 · 「~11µs 诊断采集税」撤回】** NOF-197/200/202 中「约 11µs 是诊断采集税」的绝对分解**撤回**：该值由两次独立运行相减（开 DIAG 67.96 − 关 DIAG 56.17）得到，而关 DIAG 五次实测跨 **56.78–70.27µs（spread 13.49µs）**，差值不能归因于诊断；**同口径配对得到的 6.49µs 不受影响**。今后只报同口径配对差值，不再报「诊断税」绝对数；若需真实绝对基线，另立同会话配对单。
 - 历史：**NOF-167（验证客户端能否读写 nsid ≠ 1 的 namespace · 完全隔离 · 2026-12-01 11:56 派）**。这是「去 RAID 化：一盤一 PSegment、member_count=11」方案的**唯一前置条件**——若客户端固定用 nsid=1，后面 8 块/11 块实验全部作废。做法：node3 上起**临时 target（独立 shm-id=2、端口 4459、NQN `nqn.2026-12.test:nof167`）+ 内存盘 `bdev_malloc`**，先只挂 nsid=2（A 段最小验证），通过后再加 nsid=1 看两 ns 的 IO 分布（B 段）。**用户 11:55 明确：不得影响现有环境，两个方案以后都要测**——严禁碰 target A（PID 3329243）、master `plain_nof135p`（2509048/2509051）、RAID0、源码。
 - 历史：**无——NOF-166 已完成（2026-11-30）**。只读重解析 NOF-165，outside 4/4 表已出：tcp 全面劣于 urma 且随拆细放大（E0 Δ 4M +33.75 → 128K +229.00；E1 +36.25 → +240.75µs/IO），与 NOF-164 的 2 遍一致；96 遍齐全、无缺 outside 字段；target/master 未动。NOF-164 的 outside 2/2 表由本表替代；NOF-165 报告已并入 outside 章节。报告见 `第四阶段_node234/NOF166_nof165_outside_2026-11-30.md`。
@@ -11695,6 +11696,131 @@ export SPDK_URMA_EID_INDEX=1
 - 不 kill 他人进程。
 - attach 失败 ⇒ 停手等 ≥25 分钟。
 - 产物 `run/nof202_*.txt`（≤2 个、每个 ≤1MB）。
+
+# NOF-203（**补丁后五段拆解复测：CV vs v2.2 忙等** · 只读 · 2026-12-03 19:12 派）
+
+## 0. 一句话
+
+**NOF-187 S1 的五段表（`read_us` 70.13 / `completion_wait_us` 56.61 / `roundtrip` 38.72 / 多等 17.89 / `read_unattributed_us` 8.16 / `nof_submit_us` 2.91 / `nof_prepare_us` 2.45）是补丁前的画像。这一单只回答一件事：打上 v2.2 之后，同一张表变成什么样，省下的时间从哪一段消失、又跑到哪一段。**
+
+## 1. 前置状态（先核，缺一停手）
+
+| 项 | 期望 |
+|---|---|
+| master | `plain_nof197`，`key_count=10000`、`evicted=0`，50056/9006/8086 在 |
+| target | node4 817599、node3 649795，4457 在，null bdev |
+| bench | `2cea4593…`（v2.2；`strings` 核 `MC_NOF_POLL_USE_CV` 命中） |
+| 数据 | 10,000 keys；本单不重写 |
+| 源码 | v2.2（+101/−9）；本单不动 |
+
+**⇒ 环境不在 ⇒ 停手回报；本单不含重建授权。不 kill 他人进程。**
+
+## 2. 公共口径（两臂完全一致）
+
+```bash
+export MC_STORE_TRANSFER_DIAG=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+# 不设 SPDK_URMA_TRACE / MC_NOF_SLOW_TRACE_THRESHOLD_US / SPDK_URMA_STAGE_TRACE_US
+```
+
+**⇒ 这是 NOF-187 S1 的原口径（DIAG 开 + rate 0.1），不是关诊断口径；两臂必须完全一致。**
+
+## 3. 测试矩阵（2 配置 × 5 遍 = 10 次读）
+
+| 组 | `MC_NOF_POLL_USE_CV` | 遍数 |
+|---|---|---|
+| CV（旧路径） | **1** | 5 |
+| 忙等（v2.2） | 不设（=0） | 5 |
+
+**⇒ 严格交替：CV1 → BUSY1 → CV2 → BUSY2 → … → CV5 → BUSY5。**
+
+**⇒ 每遍读 1 次 10,000 keys，遍间 `sleep 5`，独立进程，超时 600s。**
+
+**⇒ 每遍开始前按 comm 精确判定 bench 残留 = 0。**
+
+## 4. 每遍要抓的字段（与原表逐项对齐）
+
+从 `get_into_breakdown` 行抓：
+
+| 字段 | 说明 |
+|---|---|
+| `read_us` | 主指标，mean + p50 |
+| `completion_wait_us` | mean |
+| `roundtrip` | mean；若 breakdown 行没有该字段，改用 `URMA_SLOW_IO` 的 `roundtrip`，**必须注明来源** |
+| 多等 | `completion_wait_us − roundtrip`，逐遍算 |
+| `read_unattributed_us` | mean |
+| `nof_submit_us` | mean |
+| `nof_prepare_us` | mean |
+
+另外记录：`phase_sampled` 行数（期望 ~957）、`Total queries`（10000）、`failed`（0）、bench P50/Avg、离群点（max>100 单独标注）。
+
+## 5. 输出格式（核心）
+
+### 5.1 两臂各 5 遍的 `read_us`
+
+| 配置 | 1 | 2 | 3 | 4 | 5 | 中位 | mean | spread |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CV | | | | | | | | |
+| 忙等 | | | | | | | | |
+
+### 5.2 五段树（两臂各一份；用中位遍或 mean，注明口径）
+
+```
+read_us __ (100%)
+├─ completion_wait_us __ (__%)
+│   ├─ roundtrip __ (__%)
+│   └─ 多等 __ (__%)
+├─ read_unattributed_us __ (__%)
+├─ nof_submit_us __ (__%)
+└─ nof_prepare_us __ (__%)
+```
+
+### 5.3 配对差（CV − 忙等），逐段
+
+| 段 | 对1 | 对2 | 对3 | 对4 | 对5 | 中位 | 正值个数 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| read_us | | | | | | | /5 |
+| completion_wait_us | | | | | | | /5 |
+| 多等 | | | | | | | /5 |
+| read_unattributed_us | | | | | | | /5 |
+| nof_submit_us | | | | | | | /5 |
+| nof_prepare_us | | | | | | | /5 |
+
+**⇒ 这张表就是答案：省下的 6.49µs 从哪一段扣掉、又加到哪一段。**
+
+## 6. 判据（描述性 + 一条一致性门槛）
+
+**一、结构一致性：** 忙等臂的 `completion_wait_us` 应低于 CV 臂；若忙等臂反而更高，或两臂差 <2µs，**停手回报，不得继续优化**。
+
+**二、归因观察（必须逐条回答）：**
+1. 多等是否下降？下降多少？
+2. `read_unattributed_us` 是否上涨（v2.2 在开 DIAG 口径曾出现 +2.92 的归因漂移）？
+3. `nof_submit_us` / `nof_prepare_us` 是否上涨？
+4. `read_us` 净变化是多少？
+
+**三、与历史表对照（仅参照，不跨口径相减）：** NOF-187 S1 的 70.13 是补丁前、同 DIAG 口径；本单 CV 臂是同一 bench 的同口径对照。**不要拿 70.13 和忙等臂直接做差**，要用本单同会话的 CV 臂做差。
+
+## 7. 回执必答（第一行）
+
+- 环境是否在；bench md5 是否 `2cea4593…`；`MC_NOF_POLL_USE_CV` 是否 `strings` 命中。
+- 10 次是否全 rc=0 / failed=0；`phase_sampled` 行数。
+- CV 与忙等各 5 遍 `read_us` + 中位 + spread。
+- 五段树两份（CV / 忙等）。
+- 逐段配对差表（5 对 + 中位 + 正值个数）。
+- 哪一段吃掉了收益、哪一段反弹。
+- 有无失败/离群/日志异常。
+
+## 8. 边界
+
+- 不改码、不重编、不重建、不重写数据；不重启 target/master/etcd。
+- 不 kill 他人进程；端口被占则停手。
+- attach 失败 ⇒ 停手等 ≥25 分钟再试，不反复重试。
+- 产物 `run/nof203_*.txt`（≤3 个、每个 ≤1MB）与 `run/nof203_pairs.csv`；原始日志留在测试机，不必回传。
+
+---
 
 # NOF-084（**已完成 · 按 A3 判据主动停手 · L0 观测** · 口径整改 400 → 2000 · 2026-11-24）
 
