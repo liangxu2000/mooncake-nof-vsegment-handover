@@ -105,7 +105,8 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**无 —— NOF-204 已完成（2026-12-03 19:41，第六阶段定论成立）**。trace 口径 3 对：**roundtrip CV 39.19 / 忙等 39.52，中位差 −0.14 ⇒ 传输层未动**；**多等 22.57 → 18.01，配对中位 2.96（3/3）**；unattr +1.12、submit +0.71 部分抵消，trace 口径 `read_us` 净 −2.60（噪声大，只作结构归因）。**补丁后不存在「唤醒②」**；正式对外用关 DIAG 的 6.49µs（NOF-202），结构解释用 trace 树。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
+- 当前任务：**NOF-205（只读解析：把「多等」拆成 caller 观察段 vs worker 段 · 零环境 · 2026-12-03 19:48 派）**。从 NOF-204 已有 6 份日志解析 `batch_get_nof_task_breakdown` 的 `observe_delay_us`，用「多等 − observe_delay」拆出 worker 侧；不重跑、不改码、不重启。
+- 历史：**NOF-204 已完成（2026-12-03 19:41，第六阶段定论成立）**。trace 口径 3 对：**roundtrip CV 39.19 / 忙等 39.52，中位差 −0.14 ⇒ 传输层未动**；**多等 22.57 → 18.01，配对中位 2.96（3/3）**；unattr +1.12、submit +0.71 部分抵消，trace 口径 `read_us` 净 −2.60（噪声大，只作结构归因）。**补丁后不存在「唤醒②」**；正式对外用关 DIAG 的 6.49µs（NOF-202），结构解释用 trace 树。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
 - **【2026-12-03 18:58 更正 · 「~11µs 诊断采集税」撤回】** NOF-197/200/202 中「约 11µs 是诊断采集税」的绝对分解**撤回**：该值由两次独立运行相减（开 DIAG 67.96 − 关 DIAG 56.17）得到，而关 DIAG 五次实测跨 **56.78–70.27µs（spread 13.49µs）**，差值不能归因于诊断；**同口径配对得到的 6.49µs 不受影响**。今后只报同口径配对差值，不再报「诊断税」绝对数；若需真实绝对基线，另立同会话配对单。
@@ -11999,6 +12000,65 @@ export SPDK_URMA_STAGE_TRACE_US=1        # ← 本单新增：roundtrip 来源
 - 不 kill 他人进程；端口被占则停手。
 - trace 日志可能较大：原始日志留测试机，回传只给汇总；产物 `run/nof204_*.txt`（≤3 个、每个 ≤1MB）与 `run/nof204_roundtrip.csv`。
 - attach 失败 ⇒ 停手等 ≥25 分钟再试，不反复重试。
+
+---
+
+# NOF-205（**只读解析：把「多等」拆成 caller 观察段 vs worker 段** · 零环境 · 2026-12-03 19:48 派）
+
+## 0. 一句话
+
+**NOF-204 的日志里已经有 `observe_delay_us`（`set_completed` 的 `completed_at_` → `nof_timing()`），它覆盖「发布 → 调用者观察 → `get_result()` → `nof_timing()`」。把它从「多等」里减掉，就能零改码得到第一层拆分：caller 侧 vs worker 侧。**
+
+## 1. 输入（只读，不重跑）
+
+- node2 `/tmp/nof204_{CV1,CV2,CV3,BUSY1,BUSY2,BUSY3}.log`（NOF-204 六份约 13MB 日志）。
+- 若文件不在 ⇒ **停手回报**，不重跑、不改环境。
+
+## 2. 解析字段
+
+从 `batch_get_nof_task_breakdown` 行取：
+
+`observe_delay_us` / `drain_us` / `task_total_us` / `submit_span_us` / `completion_span_us` / `poll_calls` / `empty_polls` / `polled_completions` / `lane` / `qpair_id` / `worker_idx`。
+
+从 `get_into_breakdown` 行取 `completion_wait_us` / `read_us` 做交叉核对。
+
+## 3. 统计
+
+每臂（CV / 忙等）每遍：n、mean、p50、p90 of `observe_delay_us`；`drain_us` mean。
+
+第一层拆分（用 NOF-204 的「多等」均值）：
+
+```
+多等 = completion_wait − roundtrip（NOF-204：CV 22.57 / 忙等 18.01）
+observe_delay = caller 侧（发布→观察→get_result→nof_timing）
+worker_side  = 多等 − observe_delay
+               （worker 回调准备 + set_completed 加锁/45字段拷贝 + publish 前段 + poll gap）
+```
+
+**⇒ 给出两臂的 `observe_delay` 差和 `worker_side` 差。**
+
+## 4. 判据 / 回答
+
+1. **两臂 `observe_delay` 差是否 ≈ NOF-204 的「多等」差（均值 4.56 / 配对中位 2.96）？**
+   - 若是 ⇒ 收益全在 caller 侧观察/唤醒；
+   - 若否 ⇒ 给出实际分布，不得强行归因。
+2. **`worker_side` 两臂是否基本相同？** 若差 >2µs，如实上报并给出每遍值。
+3. 给出 `observe_delay` 占「多等」的比例（每臂）。
+4. 若 `observe_delay_us` 缺失或 `batch_get_nof_task_breakdown` 行数 <500/遍，标注覆盖不足，停手回报。
+
+## 5. 边界
+
+- 只读现有日志；不重跑、不改码、不重启、不动环境。
+- 不 kill 他人进程；不写数据。
+- 产物 `run/nof205_observe_split.txt`、`run/nof205_observe.csv`（≤2 个、每个 ≤1MB）。
+
+## 6. 回执必答（第一行）
+
+- 6 个日志是否都在；每遍 `batch_get_nof_task_breakdown` 行数。
+- 两臂 `observe_delay_us` 的 mean/p50/p90 + 两臂差。
+- `worker_side` 两臂值 + 两臂差。
+- 是否支持「收益全在 caller 侧观察」；若不支持，给出实际分布。
+- 有无缺字段 / 覆盖不足。
 
 ---
 
