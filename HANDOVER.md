@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-203（补丁后五段拆解复测 · 只读 · 2026-12-03 19:12 派）**。同一 4 MiB plain E1 口径（`MC_STORE_TRANSFER_DIAG=1` + `MC_HIFREQ_LOG_SAMPLE_RATE=0.1`、null bdev、10,000 keys、bench `2cea4593` v2.2），**CV vs v2.2 忙等各 5 遍严格交替**，输出与 NOF-187 S1 同结构的五段表：`read_us / completion_wait_us / roundtrip / 多等 / read_unattributed_us / nof_submit_us / nof_prepare_us`，回答「补丁后这棵树变成什么样」。不改码、不重编、不重建、不写数据。
+- 当前任务：**无 —— NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
 - **【2026-12-03 18:58 更正 · 「~11µs 诊断采集税」撤回】** NOF-197/200/202 中「约 11µs 是诊断采集税」的绝对分解**撤回**：该值由两次独立运行相减（开 DIAG 67.96 − 关 DIAG 56.17）得到，而关 DIAG 五次实测跨 **56.78–70.27µs（spread 13.49µs）**，差值不能归因于诊断；**同口径配对得到的 6.49µs 不受影响**。今后只报同口径配对差值，不再报「诊断税」绝对数；若需真实绝对基线，另立同会话配对单。
 - 历史：**NOF-167（验证客户端能否读写 nsid ≠ 1 的 namespace · 完全隔离 · 2026-12-01 11:56 派）**。这是「去 RAID 化：一盤一 PSegment、member_count=11」方案的**唯一前置条件**——若客户端固定用 nsid=1，后面 8 块/11 块实验全部作废。做法：node3 上起**临时 target（独立 shm-id=2、端口 4459、NQN `nqn.2026-12.test:nof167`）+ 内存盘 `bdev_malloc`**，先只挂 nsid=2（A 段最小验证），通过后再加 nsid=1 看两 ns 的 IO 分布（B 段）。**用户 11:55 明确：不得影响现有环境，两个方案以后都要测**——严禁碰 target A（PID 3329243）、master `plain_nof135p`（2509048/2509051）、RAID0、源码。
@@ -11698,6 +11698,49 @@ export SPDK_URMA_EID_INDEX=1
 - 产物 `run/nof202_*.txt`（≤2 个、每个 ≤1MB）。
 
 # NOF-203（**补丁后五段拆解复测：CV vs v2.2 忙等** · 只读 · 2026-12-03 19:12 派）
+
+> **【2026-12-03 19:24 裁决 · 补丁画像成立 · BUSY5 剔除 · roundtrip 层不补】**
+>
+> ### 1. 结果（全 5 对 / 剔除 BUSY5）
+>
+> | 指标 | 全 5 对 | 剔除 BUSY5（4/4） |
+> |---|---|---|
+> | `completion_wait_us` 配对差中位 | **6.30**（4/5 正） | **6.34**（4/4 正） |
+> | `read_us` 配对差中位 | **5.50**（4/5 正） | **5.57**（4/4 正） |
+> | `read_unattributed_us` 配对差中位 | **−0.73**（忙等更大） | **−0.59** |
+> | `nof_submit_us` 配对差中位 | −0.02 | +0.08 |
+> | `nof_prepare_us` 配对差中位 | −0.13 | −0.09 |
+>
+> **⇒ 收益全部在 `completion_wait`；`read_unattributed_us` 部分反弹；`submit`/`prepare` 不再像 v1 那样被拖慢（v1 曾 +3.23/+1.44）。**
+>
+> ### 2. BUSY5 处置：剔除
+>
+> **⇒ BUSY5 `read_us` 74.64 为全场最高，且 `submit` 5.04、`unattr` 9.30、`prepare` 3.69 同时全场最高；这三段与补丁无关 ⇒ 系统性瞬态，不是补丁效应。**
+> **⇒ 按用户 2026-12-03 17:52 的规则直接剔除；全 5 对结果同时保留，结论不变（剔除后 4/4 正，幅度 6.34/5.57）。**
+>
+> ### 3. roundtrip / 多等：不补，且旧 17.89 不得当同口径基线
+>
+> **⇒ 任务书授权口径（DIAG=1 + rate0.1、不设 TRACE）下，`get_into_breakdown` 无 `roundtrip` 字段，`URMA_SLOW_IO` 10/10 遍为 0 ⇒ 两处都取不到。测试 agent 没有擅自开 TRACE，正确。**
+> **⇒ 复核：NOF-187 S1 的 `roundtrip 38.72` 引用的是 NOF-183 双 trace 口径的历史值，不是 S1 当次实测 ⇒ 原树是「S1 分段 + trace 层」的拼接，「多等 17.89」是跨口径复合值。**
+> **⇒ 裁定：不授权为补这一层去开 TRACE。`roundtrip` 不是客户端开销，补丁不改它；开 TRACE 会改变口径并引入采集开销，得到的树不能与本单直接比。旧 17.89 从今以后只作历史参照，不再作为补丁前后的同口径基线。**
+> **⇒ 若将来确实需要完整五段树，另立 trace 口径诊断单，单独成表，不与本单混算。**
+>
+> ### 4. 第六阶段正式画像（可以采用）
+>
+> **⇒ 按两个口径分别写，不混算：**
+> - **关 DIAG（NOF-202）**：`read_us` 配对差中位 **6.49µs**（5/5）。
+> - **开 DIAG + rate0.1（NOF-203）**：`completion_wait` **−6.30**（4/5；剔除 BUSY5 后 −6.34，4/4），`unattr` +0.73 部分抵消，净 **−5.50**（剔除后 −5.57）；`submit`/`prepare` 不变。
+>
+> **⇒ 两个口径方向一致、量级一致；差异来自 `unattr` 归因边界与采集，不构成矛盾。**
+>
+> ### 5. 偏差
+>
+> **⇒ `phase_sampled` 984–1044，与任务书期望 ~957 同量级但略多，具体原因 [未获取]，不影响结论。**
+> **⇒ 离群：BUSY1 max 335、CV5 max 305 各 1 个样本；BUSY5 为整遍异常，已按规则剔除并单列。**
+>
+> ### 6. 下一步
+>
+> **⇒ 客户端 `read_us` 残余的画像已完成；下一步候选 v3（空隙 A + `ParseTransPortStr` 缓存 + `isReady` 原子快路径），需单独派单并同口径配对验证，判据 ≥2µs。**
 
 ## 0. 一句话
 
