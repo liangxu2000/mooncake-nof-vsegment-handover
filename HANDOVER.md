@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-205（只读解析：把「多等」拆成 caller 观察段 vs worker 段 · 零环境 · 2026-12-03 19:48 派）**。从 NOF-204 已有 6 份日志解析 `batch_get_nof_task_breakdown` 的 `observe_delay_us`，用「多等 − observe_delay」拆出 worker 侧；不重跑、不改码、不重启。
+- 当前任务：**无 —— NOF-205 已完成（2026-12-03 20:01；停手正确，根因更正：`batch_get_nof_task_breakdown` 在 `Client::BatchGet` 路径，本 bench 走单 key `get_into`，该行从未发射；9 门控不是主因）**。下一步 **NOF-206（C 方案专用打点）待出补丁**：在 `SpdkNofOperationState` 加独立 `NofWaitBreakdown`（6 个时间戳，`MC_NOF_WAIT_BREAKDOWN=1` 控制，基于 v2.2），在 `TransferReadInternal` 打印。
 - 历史：**NOF-204 已完成（2026-12-03 19:41，第六阶段定论成立）**。trace 口径 3 对：**roundtrip CV 39.19 / 忙等 39.52，中位差 −0.14 ⇒ 传输层未动**；**多等 22.57 → 18.01，配对中位 2.96（3/3）**；unattr +1.12、submit +0.71 部分抵消，trace 口径 `read_us` 净 −2.60（噪声大，只作结构归因）。**补丁后不存在「唤醒②」**；正式对外用关 DIAG 的 6.49µs（NOF-202），结构解释用 trace 树。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
@@ -12004,6 +12004,35 @@ export SPDK_URMA_STAGE_TRACE_US=1        # ← 本单新增：roundtrip 来源
 ---
 
 # NOF-205（**只读解析：把「多等」拆成 caller 观察段 vs worker 段** · 零环境 · 2026-12-03 19:48 派）
+
+> **【2026-12-03 20:01 裁决 · 停手正确 · 根因更正：不是 9 门控，是日志在 BatchGet 路径】**
+>
+> ### 1. 回执事实
+>
+> **⇒ 6/6 日志都在；`batch_get_nof_task_breakdown` 全 0；`observe_delay_us` 不可得；8 份历史日志同样为 0。按任务书 §4.4 停手正确。**
+>
+> ### 2. 根因更正（关键）
+>
+> **⇒ `batch_get_nof_task_breakdown` 在 `Client::BatchGet` 的等待循环里（`client_service.cpp:2032` 起，发射点在 2313–2338）；而本 bench 走的是单 key `get_into` / `TransferReadInternal`（`real_client.cpp:4598` 的 `get_into_breakdown`）。**
+> **⇒ 该行从未在本 workload 发射，先于 9 门控：即使 `SpdkNofTaskCompletion` 的 9 个门控全通过，单 key 路径也不会打印它。**
+> **⇒ 9 门控可能也确实不满足，但它不是本单缺字段的主因；测试 agent 的根因判断需更正。**
+>
+> ### 3. 处置：不走 A/B，走 C（专用打点）
+>
+> | 方案 | 判断 |
+> |---|---|
+> | A（绕开 9 门控的采集开关） | **不采用**：仍只服务 BatchGet 路径，单 key 路径还是拿不到 |
+> | B（修 9 门控发射条件） | **不采用**：同上；且改动 fragile 的 timing 组装，风险高、不对口 |
+> | **C（专用 `NofWaitBreakdown`）** | **采用**：在 `SpdkNofOperationState` 内独立记录 6 个时间戳，由 `MC_NOF_WAIT_BREAKDOWN=1` 控制；在 `TransferReadInternal` 的 `future->get()` 之后打印。**不依赖 `NofTransferTiming`、不依赖 9 门控、不依赖 BatchGet。** |
+>
+> ### 4. 打点内容（第二层）
+>
+> **⇒ `callback_start / set_completed_enter / publish / observe / get_result_start / get_result_end / wait_end`；拆成 6 段 + 1 个 poll gap 残差。默认关，CV/忙等两臂同开，L0 观测。**
+> **⇒ 必须基于 v2.2（`+101/−9`）打补丁，不改 v2.2 的 release/acquire 与忙等机制。**
+>
+> ### 5. 下一步
+>
+> **⇒ NOF-206：出 C 方案补丁 + 重编 + CV/忙等 3 对（10,000 keys、DIAG 关、仅新开关开），输出 6 段时间戳与 poll gap。待出补丁后派单。**
 
 ## 0. 一句话
 
