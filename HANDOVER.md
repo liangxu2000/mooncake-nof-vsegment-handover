@@ -105,7 +105,10 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-210 待执行（2026-12-04）——只读解析 NOF-209 日志，补出 v4 同 run 的 `read_us`，与九段 join，给出 CV/忙等真实客户端开销；不重跑、不改码、不动环境**。
+- 当前任务：**无 —— NOF-210 已完成（2026-12-04，同 run join 100%）**。同 run `read_us` CV **61.03** / 忙等 **59.28**；客户端非传输 **23.03 / 21.46**；`publish_to_observe` +5.06（3/3），但被 wait 外 +1.84、`wait_to_dequeue` +0.39 抵消，净 +3.17（2/3，噪声主导）。**v4 口径不可与非插桩 NOF-202 的 6.49µs 直接比；正式收益仍用 6.49。** 下一步建议收口；若继续，唯一候选 v5 worker 短 spin。
+  - **更正**：NOF-210 的 `pre_gap = read_us − full_total` 是“wait 外”（prepare + submit + unattr），**不是** `wait_to_dequeue`；`wait_to_dequeue` 在 `full_total` 内。不要再把 11.05/12.89 当成 wait_start→dequeue 的间隙。
+  - 同 run 分解（v4，mean）：CV `read_us 61.03 = wait 外 11.05 + full_total 49.98`；`full_total = transport 38.00 + wait 非传输 11.98`（`wait_to_dequeue 2.90 + dequeue 1.62 + publish 4.81 + 截断 2.64`）。忙等 `read_us 59.28 = wait 外 12.89 + full_total 46.39`；`full_total = transport 37.82 + wait 非传输 8.57`（`wait_to_dequeue 4.11 + dequeue 2.09 + publish 0.01 + 截断 2.36`）。
+  - 以下为 NOF-210 已完成的任务书记录：
   - 目标：回答“v4 这一 run 里，`read_us` 到底是多少；`read_us − first_submit_to_callback`（同 run 客户端非传输开销）是多少”，不再用跨 run 的 58.35/51.79 估算。
   - 输入：node2 `/tmp/nof209_{CV1,BUSY1,CV2,BUSY2,CV3,BUSY3}.log`（已存在，约 12.9MB/份）。
   - 步骤：
