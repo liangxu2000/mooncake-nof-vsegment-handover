@@ -105,7 +105,17 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-211 待执行（2026-12-04）——trace + v4 同 run 采集，量 `submit 点开销 + completion dispatch = first_submit_to_callback − roundtrip`；不改码、不重编、不写数据**。
+- 当前任务：**NOF-212 待执行（2026-12-04）——同会话量 v4 插桩税（`MC_NOF_WAIT_BREAKDOWN=0/1`），判断 v4 段能否直接当 clean 拆解；不改码、不重编、不写数据**。
+  - 目标：同一会话、同一 bench、同一数据，CV/忙等各做 3 对“flag off vs on”，量 `read_us` 的差 = v4 插桩税；若税 ≤1µs，v4 段可直接当 clean 拆解；若 >1µs，停手，开发侧另做轻量采样补丁（ring buffer，不逐 read 打日志）。
+  - 环境：10k keys、null bdev、v4 源码/bench `ec722102…`；DIAG 关、trace 关；只切 `MC_NOF_WAIT_BREAKDOWN`。
+  - 步骤：
+    1. §1 环境核查：master/targets/四端口/10k 读 failed=0；bench md5；strings 命中 `MC_NOF_WAIT_BREAKDOWN`；无残留 bench。
+    2. 12 次读：CV-off1→CV-on1→BUSY-off1→BUSY-on1→…×3；每遍 10k 读。
+    3. 每 run 取 `read_us` mean/p50/p90；off/on 按 run 对算配对差 median 与方向。
+    4. 若 on 臂 `nof_wait_breakdown` 行数 <500，标注覆盖不足；仍可给 read_us 税。
+  - 停手：环境不满足、或 on 臂无 `nof_wait_breakdown`；停手回报，不猜。
+  - 产物：`nof212_v4tax.txt`、`nof212_v4tax.csv`（每 run 一行）。
+- 暂缓：**NOF-211（trace+v4）暂不执行**——它测的是两个插桩量的差，不是 clean 拆解；等 NOF-212 结果后再决定是否需要。以下为 NOF-211 任务书记录：
   - 目标：在同一遍读里同时拿到 `roundtrip_us`（trace）和 `first_submit_to_callback_us`（v4），拆出 roundtrip 之外的 submit 点开销 + completion dispatch；不再用跨 run 的 38.00 vs 39.19 比较。
   - 环境：10k keys、null bdev、v4 源码/bench（当前 `ec722102…`）；`SPDK_URMA_STAGE_TRACE_US=1` + `MC_NOF_WAIT_BREAKDOWN=1`，DIAG 关；CV/忙等各 3 遍严格交替。
   - 步骤：
