@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-209（v4 pre-gap 打点 + 重编 + CV/忙等 3 对 · 需改码/重编 · 2026-12-04 10:46 派）**。NOF-208 六段显示收益 100% 在 caller `publish_to_observe`，worker/get_result 全 0；剩余「多等」在 `pre_roundtrip_gap`。v4 补丁基于 v3（`+53/−3`），新增 `wait_start → worker_dequeue → first_submit → callback_start` 打点，10k keys、DIAG 关、CV/忙等各 3 对。
+- 当前任务：**无 —— NOF-209 已完成（2026-12-04 11:04，九段拆分成立）**。传输 `first_submit_to_callback` 占 **76–82%**；`publish_to_observe` CV **4.81** → 忙等 **0.01**（配对中位 5.06，3/3）；`wait_to_dequeue` 2.90/4.08、`dequeue_to_first_submit` 1.62/2.08 是剩余客户端项（约 **4.5–6.2µs**），忙等略高。**客户端开销线建议收口**；若要继续，唯一候选 v5：worker 短空闲 spin（50µs）。
 - 历史：**NOF-204 已完成（2026-12-03 19:41，第六阶段定论成立）**。trace 口径 3 对：**roundtrip CV 39.19 / 忙等 39.52，中位差 −0.14 ⇒ 传输层未动**；**多等 22.57 → 18.01，配对中位 2.96（3/3）**；unattr +1.12、submit +0.71 部分抵消，trace 口径 `read_us` 净 −2.60（噪声大，只作结构归因）。**补丁后不存在「唤醒②」**；正式对外用关 DIAG 的 6.49µs（NOF-202），结构解释用 trace 树。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
@@ -12416,6 +12416,34 @@ export SPDK_URMA_EID_INDEX=1
 ---
 
 # NOF-209（**v4 pre-gap 打点 + 重编 + CV/忙等 3 对** · 需改码/重编 · 2026-12-04 10:46 派）
+
+> **【2026-12-04 11:04 裁决 · 九段拆分成立 · 传输主导 · 客户端剩余约 5µs · 建议收口】**
+>
+> ### 1. 结果
+>
+> - 补丁 `+53/−3` 命中、编译成功、6/6 rc=0/failed=0。
+> - **最大段 `first_submit_to_callback` 38.01 / 37.82µs，占 76.0% / 81.6%** ⇒ roundtrip/传输主导，不是客户端开销。
+> - `publish_to_observe`：CV 4.81 → 忙等 0.01；配对中位 **5.06**，方向 **3/3** ⇒ 补丁收益仍在这一段。
+> - `wait_to_dequeue`：CV 2.90 vs 忙等 4.08；配对中位 −0.39，方向 0/3 ⇒ 忙等略差，不是补丁收益。
+> - `dequeue_to_first_submit`：CV 1.62 vs 忙等 2.08；配对 −0.15，方向 0/3。
+> - `cb_prepare` / `set_completed` / `observe_to_get_result` / `get_result` / `after` 全 0–0.01（亚 µs）。
+> - 负值：`wait_to_dequeue` 2/12292 = 0.016%（均 −2µs），未截断。
+>
+> ### 2. 闭合判据
+>
+> **⇒ 九段和 vs `full_total` 的残差 1.91–3.12µs，4/6 遍 >2µs。**
+> **⇒ 与「九段各自整 µs 向下取整、每项最多丢 <1µs」吻合（最坏 9µs），判为截断误差，不是数据矛盾；若要精确闭合，把日志改成 ns 落盘即可，不影响结论。**
+>
+> ### 3. 结论
+>
+> **⇒ 补丁后，客户端可优化项只剩 `wait_to_dequeue`（~2.9µs）+ `dequeue_to_first_submit`（~1.6µs），合计约 4.5–6.2µs；其余 ~38µs 是 roundtrip/传输。**
+> **⇒ 这两段在忙等臂反而略高，说明它们是 worker 调度/setup，不是 cv 唤醒；继续压的收益上限约 5µs。**
+> **⇒ 建议客户端开销线就此收口**：补丁目标（cv 唤醒）已完成，正式收益 6.49µs（NOF-202）；剩余 ~5µs 属 worker 调度/setup，ROI 低。
+> **⇒ 若用户坚持继续，唯一候选是 v5：给 NoF worker 加短空闲 spin（如 50µs，非 TE 的 100ms），只测 `wait_to_dequeue` 与 CPU 占用；预期收益 ≤3µs，风险是烧核。**
+>
+> ### 4. 环境末态
+>
+> **master 817852、node4 817599、node3 649795、四端口；key_count 20000、evicted 0；每段 39.06GiB；bench `ec722102…`；源码 v4；未写/删数据、未新建 cid。**
 
 ## 0. 一句话
 
