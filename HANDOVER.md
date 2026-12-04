@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-207（v3 六段拆分 · 5k 口径 · 只读 · 2026-12-04 09:15 派）**。NOF-206 环境只有 5,000 唯一 key，`--num_keys=10000` 从 key 5000 起全部 `-704`；本单改 `--num_keys=5000`，DIAG 关、`MC_NOF_WAIT_BREAKDOWN=1` + `MC_HIFREQ_LOG_SAMPLE_RATE=0.1`，CV/忙等各 3 对，输出六段树 + 配对差；不写数据、不改码、不重启。
+- 当前任务：**NOF-208（先补到 10k keys，再跑 v3 六段拆分 · 需一次写入 + 只读矩阵 · 2026-12-04 09:17 派）**。用户明确要 1w keys：优先补写 key 5000–9999，若写入工具不支持起始 key 则 `--num_keys=10000` 从头写（null bdev，无真实数据）；写后以 **10k 读 failed=0** 为准，再跑 CV/忙等各 3 对六段矩阵。
 - 历史：**NOF-204 已完成（2026-12-03 19:41，第六阶段定论成立）**。trace 口径 3 对：**roundtrip CV 39.19 / 忙等 39.52，中位差 −0.14 ⇒ 传输层未动**；**多等 22.57 → 18.01，配对中位 2.96（3/3）**；unattr +1.12、submit +0.71 部分抵消，trace 口径 `read_us` 净 −2.60（噪声大，只作结构归因）。**补丁后不存在「唤醒②」**；正式对外用关 DIAG 的 6.49µs（NOF-202），结构解释用 trace 树。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
@@ -12222,6 +12222,13 @@ export SPDK_URMA_EID_INDEX=1
 
 # NOF-207（**v3 六段拆分：5k 口径 CV vs 忙等** · 只读 · 2026-12-04 09:15 派）
 
+> **【2026-12-04 09:17 用户裁决 · 要 1w keys · NOF-207 的 5k 方案作废，改派 NOF-208】**
+>
+> - **用户明确要 10,000 keys，不采用 5k 降级。**
+> - **授权一次写入**：优先补写 key 5000–9999；若写入工具不支持起始 key，则 `--num_keys=10000` 从头写（null bdev，无真实数据；覆盖 0–4999 可接受）。
+> - **写后以 `--num_keys=10000` 读 failed=0 为准**；master 的 `key_count` 若为副本计数，记录但不作唯一标准。
+> - **NOF-208 见下**；NOF-207 不再执行。
+
 ## 0. 一句话
 
 **NOF-206 已证明 v3 打点工作，但环境只有 5,000 个唯一 key。这一单改用 `--num_keys=5000`，不写数据，跑 CV/忙等各 3 对，拿六段拆分。**
@@ -12297,6 +12304,88 @@ total_us
 - 只读；不改码、不重编、不重建、不重写数据、不重启 target/master/etcd。
 - 不 kill 他人进程；环境不在则停手。
 - 产物 `run/nof207_*.txt`（≤3 个、每个 ≤1MB）与 `run/nof207_segments.csv`；原始日志留测试机。
+
+---
+
+# NOF-208（**先补到 10k keys，再跑 v3 六段拆分** · 需一次写入 + 只读矩阵 · 2026-12-04 09:17 派）
+
+## 0. 一句话
+
+**用户要 1w keys；先把唯一 key 从 5,000 补到 10,000（或从头写 10k），验证 `--num_keys=10000` 读 failed=0，再跑 v3 六段拆分 CV/忙等 3 对。**
+
+## 1. 前置（先核，缺一停手）
+
+| 项 | 期望 |
+|---|---|
+| 源码 | v3 已应用（相对 v2.2 `+143/−3`） |
+| bench | `2d8509f0…`；`MC_NOF_WAIT_BREAKDOWN` strings 命中 |
+| master | `plain_nof197`，现有 5,000 唯一 key |
+| target | node4 817599、node3 649795，null bdev |
+
+**⇒ 环境不在 ⇒ 停手回报；不 kill 他人进程。**
+
+## 2. A 段：写入到 10k
+
+- **优先**：补写 key 5000–9999（若写入工具支持起始 key）。
+- **否则**：`--num_keys=10000` 从头写；覆盖 0–4999 可接受（null bdev，无真实数据）。
+- 记录：写入命令、`Keys`、`logical_used`、failed、耗时；master `key_count`（若为副本计数，注明）。
+- **验收：`--num_keys=10000` 读 1 遍，failed=0。** `Total queries` 记录实际值（若按副本计为 20000，属正常）。
+- **若写入在某个 key 失败，或需要新 cid / 重启 master ⇒ 停手回报，不跑 B 段。**
+- 只写当前 plain cid 的合成数据；不碰真实盘/RAID0、不写其他 cid。
+
+## 3. B 段：v3 六段矩阵
+
+公共 env（**DIAG 关，只开新打点**）：
+
+```bash
+export MC_NOF_WAIT_BREAKDOWN=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+# 不设 MC_STORE_TRANSFER_DIAG / SPDK_URMA_STAGE_TRACE_US / MC_NOF_SLOW_TRACE_THRESHOLD_US
+```
+
+| 组 | `MC_NOF_POLL_USE_CV` | 遍数 |
+|---|---|---|
+| CV | **1** | 3 |
+| 忙等 | 不设（=0） | 3 |
+
+- **`--num_keys=10000`**；严格交替 CV1→BUSY1→CV2→BUSY2→CV3→BUSY3。
+- 每遍约 4s；遍间 `sleep 5`；独立进程；超时 600s；每遍前按 comm 判残留=0。
+
+## 4. 记录
+
+- 每遍 `nof_wait_breakdown` 行数（期望 ~1000，rate 0.1）。
+- 六段：`cb_prepare_us` / `set_completed_us` / `publish_to_observe_us` / `observe_to_get_result_us` / `get_result_us` / `after_get_result_us`；`total_us`。
+- `completion_wait_us` 若为 `-1` 属正常（DIAG 关），**不作闭合要求**；用 `total_us` 闭合。
+- 每臂每遍 n / mean / p50；两臂逐段差 + 配对差中位。
+- `failed` 必须 0；`Total queries` 记录实际值。
+
+## 5. 输出与判据
+
+两棵六段树（CV / 忙等）+ 逐段配对差表（3 对 + 中位 + 方向）。
+
+1. **A 段 10k 读 failed=0**；否则停手。
+2. 六字段全有，`nof_wait_breakdown` 行数 ≥500/遍；否则停手回报。
+3. 六段之和与 `total_us` 差 ≤2µs；`total_us` 不为 -1。
+4. 指出最大段：`cb_prepare + set_completed` vs `publish_to_observe + observe_to_get_result + get_result + after`，判定 worker/caller 主导。
+5. 两臂同一分段差 >2µs 时如实上报。
+
+## 6. 回执必答（第一行）
+
+- 写入命令、`Keys`、`logical_used`、failed；10k 读是否 failed=0；master `key_count`（注明是否副本计数）。
+- 6 次是否全 rc=0 / failed=0；每遍 `nof_wait_breakdown` 行数。
+- 两棵六段树 + 逐段配对差表。
+- 最大段与 worker/caller 占比。
+- 有无缺字段 / 日志爆量 / 闭合偏差。
+
+## 7. 边界
+
+- 只写当前 plain cid 的合成数据（null bdev）；不碰真实盘/RAID0、不写其他 cid。
+- 不重启 target/master/etcd；若写入必须重启 ⇒ 停手回报。
+- 不 kill 他人进程；不删数据。
+- 产物 `run/nof208_*.txt`（≤3 个、每个 ≤1MB）与 `run/nof208_segments.csv`；原始日志留测试机。
 
 ---
 
