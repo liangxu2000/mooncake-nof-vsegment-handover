@@ -1,0 +1,134 @@
+diff --git a/mooncake-store/include/transfer_task.h b/mooncake-store/include/transfer_task.h
+index 481550a..367f483 100644
+--- a/mooncake-store/include/transfer_task.h
++++ b/mooncake-store/include/transfer_task.h
+@@ -142,10 +142,15 @@ inline std::ostream& operator<<(std::ostream& os,
+     }
+ }
+ 
+-// Six-timestamp breakdown for the residual inside completion_wait_us
+-// ("多等"). Enabled only by MC_NOF_WAIT_BREAKDOWN=1. The worker writes the
+-// first three fields before the release gate; the caller writes the rest.
++// Ten-timestamp breakdown for the residual inside completion_wait_us
++// ("多等"). Enabled only by MC_NOF_WAIT_BREAKDOWN=1. The worker writes
++// worker_dequeue/first_submit/callback_start/set_completed_enter/publish
++// before the release gate; the caller writes wait_start/observe/
++// get_result_start/get_result_end/wait_end.
+ struct NofWaitBreakdown {
++    int64_t wait_start_ns = 0;
++    int64_t worker_dequeue_ns = 0;
++    int64_t first_submit_ns = 0;
+     int64_t callback_start_ns = 0;
+     int64_t set_completed_enter_ns = 0;
+     int64_t publish_ns = 0;
+@@ -566,6 +571,7 @@ class TransferFuture {
+     std::optional<NofTransferTiming> nofTiming() const;
+ 
+     // Wait-breakdown helpers (MC_NOF_WAIT_BREAKDOWN=1).
++    void nofMarkWaitStart();
+     void nofMarkWaitEnd();
+     NofWaitBreakdown nofWaitBreakdown() const;
+ 
+diff --git a/mooncake-store/src/client_service.cpp b/mooncake-store/src/client_service.cpp
+index 7a46ae4..03d0711 100644
+--- a/mooncake-store/src/client_service.cpp
++++ b/mooncake-store/src/client_service.cpp
+@@ -6048,6 +6048,7 @@ ErrorCode Client::TransferData(
+     const auto wait_start = current_read_phases
+         ? std::chrono::steady_clock::now()
+         : std::chrono::steady_clock::time_point{};
++    future->nofMarkWaitStart();
+     const ErrorCode transfer_result = future->get();
+     AddReadPhase(&ReadPhaseDiagnostics::wait_us, wait_start);
+     if (NofWaitBreakdownEnabled() &&
+@@ -6059,6 +6060,16 @@ ErrorCode Client::TransferData(
+             if (begin <= 0 || end <= 0 || end < begin) return -1;
+             return (end - begin) / 1000;
+         };
++        auto signed_delta_us = [](int64_t begin, int64_t end) -> int64_t {
++            if (begin <= 0 || end <= 0) return -1;
++            return (end - begin) / 1000;
++        };
++        const int64_t wait_to_dequeue_us =
++            signed_delta_us(wb.wait_start_ns, wb.worker_dequeue_ns);
++        const int64_t dequeue_to_first_submit_us =
++            signed_delta_us(wb.worker_dequeue_ns, wb.first_submit_ns);
++        const int64_t first_submit_to_callback_us =
++            signed_delta_us(wb.first_submit_ns, wb.callback_start_ns);
+         const int64_t cb_prepare_us =
+             delta_us(wb.callback_start_ns, wb.set_completed_enter_ns);
+         const int64_t set_completed_us =
+@@ -6073,8 +6084,15 @@ ErrorCode Client::TransferData(
+             delta_us(wb.get_result_end_ns, wb.wait_end_ns);
+         const int64_t total_us =
+             delta_us(wb.callback_start_ns, wb.wait_end_ns);
++        const int64_t full_total_us =
++            signed_delta_us(wb.wait_start_ns, wb.wait_end_ns);
+         MC_LOG(INFO) << "nof_wait_breakdown trace_id="
+                      << mooncake::logging::CurrentTraceId()
++                     << " wait_to_dequeue_us=" << wait_to_dequeue_us
++                     << " dequeue_to_first_submit_us="
++                     << dequeue_to_first_submit_us
++                     << " first_submit_to_callback_us="
++                     << first_submit_to_callback_us
+                      << " cb_prepare_us=" << cb_prepare_us
+                      << " set_completed_us=" << set_completed_us
+                      << " publish_to_observe_us=" << publish_to_observe_us
+@@ -6083,6 +6101,7 @@ ErrorCode Client::TransferData(
+                      << " get_result_us=" << get_result_us
+                      << " after_get_result_us=" << after_get_result_us
+                      << " total_us=" << total_us
++                     << " full_total_us=" << full_total_us
+                      << " completion_wait_us="
+                      << (current_read_phases
+                              ? current_read_phases->wait_us
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index 1ec5248..a8d9255 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -1056,6 +1056,13 @@ void SpdkNofWorkerPool::workerThread(int work_idx) {
+                     task->timing->worker_dequeued_at =
+                         std::chrono::steady_clock::now();
+                 }
++                if (task->state && NofWaitBreakdownEnabled()) {
++                    if (auto* wb = task->state->nof_wait_breakdown()) {
++                        if (wb->worker_dequeue_ns == 0) {
++                            wb->worker_dequeue_ns = NofSteadyNanos();
++                        }
++                    }
++                }
+                 task->worker_index = work_idx;
+ 
+                 SpdkNofQos* nof_qos = nullptr;
+@@ -1389,6 +1396,15 @@ void SpdkNofWorkerPool::workerThread(int work_idx) {
+                                     task->timing->first_credit_wait_us =
+                                         task->timing->credit_wait_us;
+                                 }
++                                if (task->state && NofWaitBreakdownEnabled()) {
++                                    if (auto* wb =
++                                            task->state->nof_wait_breakdown()) {
++                                        if (wb->first_submit_ns == 0) {
++                                            wb->first_submit_ns =
++                                                NofSteadyNanos();
++                                        }
++                                    }
++                                }
+                                 ++nof_qos->first_submit_count;
+                                 nof_qos->first_submit_wait_us +=
+                                     static_cast<uint64_t>(
+@@ -2273,6 +2289,15 @@ std::optional<NofTransferTiming> TransferFuture::nofTiming() const {
+     return state_->nof_timing();
+ }
+ 
++void TransferFuture::nofMarkWaitStart() {
++    if (!NofWaitBreakdownEnabled()) {
++        return;
++    }
++    if (auto* wb = state_->nof_wait_breakdown()) {
++        wb->wait_start_ns = NofSteadyNanos();
++    }
++}
++
+ void TransferFuture::nofMarkWaitEnd() {
+     if (!NofWaitBreakdownEnabled()) {
+         return;

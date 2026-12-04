@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-208（先补到 10k keys，再跑 v3 六段拆分 · 需一次写入 + 只读矩阵 · 2026-12-04 09:17 派）**。用户明确要 1w keys：优先补写 key 5000–9999，若写入工具不支持起始 key 则 `--num_keys=10000` 从头写（null bdev，无真实数据）；写后以 **10k 读 failed=0** 为准，再跑 CV/忙等各 3 对六段矩阵。
+- 当前任务：**NOF-209（v4 pre-gap 打点 + 重编 + CV/忙等 3 对 · 需改码/重编 · 2026-12-04 10:46 派）**。NOF-208 六段显示收益 100% 在 caller `publish_to_observe`，worker/get_result 全 0；剩余「多等」在 `pre_roundtrip_gap`。v4 补丁基于 v3（`+53/−3`），新增 `wait_start → worker_dequeue → first_submit → callback_start` 打点，10k keys、DIAG 关、CV/忙等各 3 对。
 - 历史：**NOF-204 已完成（2026-12-03 19:41，第六阶段定论成立）**。trace 口径 3 对：**roundtrip CV 39.19 / 忙等 39.52，中位差 −0.14 ⇒ 传输层未动**；**多等 22.57 → 18.01，配对中位 2.96（3/3）**；unattr +1.12、submit +0.71 部分抵消，trace 口径 `read_us` 净 −2.60（噪声大，只作结构归因）。**补丁后不存在「唤醒②」**；正式对外用关 DIAG 的 6.49µs（NOF-202），结构解释用 trace 树。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
@@ -12309,6 +12309,32 @@ total_us
 
 # NOF-208（**先补到 10k keys，再跑 v3 六段拆分** · 需一次写入 + 只读矩阵 · 2026-12-04 09:17 派）
 
+> **【2026-12-04 10:46 裁决 · 六段拆分成立 · 收益 100% 在 caller `publish_to_observe` · 下一步 v4 pre-gap】**
+>
+> ### 1. 结果
+>
+> - 10k 写入成功：**20,000 对象 / 0 failed**；10k 读 **failed=0**；6/6 rc=0。
+> - 六段：worker `cb_prepare` / `set_completed` **六遍全 0.00**；`get_result` / `after_get_result` 全 0；`observe_to_get_result` 仅 CV1 0.99，其余 0。
+> - 唯一非零段：**CV `publish_to_observe` 9.11 / 4.99 / 4.60，忙等 0 / 0 / 0；配对中位 5.00，方向 3/3。**
+> - `total_us`：CV 11.19 / 6.00 / 5.68；忙等 0.65 / 2.00 / 0.78；poll gap 1.08 / 1.01 / 1.07 vs 0.64 / 2.00 / 0.78。
+> - bench P50 配对 32.28 / −6.95 / 3.30，中位 3.30、方向 2/3，噪声大，**不作方向依据**。
+>
+> ### 2. 结论
+>
+> **⇒ 补丁的收益 100% 落在 caller 侧 `publish_to_observe`（cv 唤醒）；worker 完成处理、`get_result` 不是下一优化点。**
+> **⇒ 剩余「多等」不在 post-roundtrip handoff：v3 busy `total_us` 0.65–2.00µs，而 DIAG-only 忙等「多等」约 9.5µs / trace 18.01µs ⇒ 大头在 `pre_roundtrip_gap`（`wait_start → worker dequeue → first submit`），即唤醒①/worker 调度。**
+> **⇒ 下一步 NOF-209：v4 pre-gap 打点，测 `wait_start → worker_dequeue → first_submit → callback_start`，再决定是否值得动 worker idle spin。**
+>
+> ### 3. 偏差
+>
+> - bench 不支持 `--start_key`，从头写 10k、覆盖 0–4999，已授权；环境 10k 唯一 / 20k 对象 / 78.12GiB。
+> - `git diff --stat` 对 HEAD 为 242/10（含 v2.2+v3）；v3 由备份双尺子验证。
+> - BUSY2 闭合恰 2.00µs 边界，接受。
+>
+> ### 4. 环境末态
+>
+> **master 817852、node4 817599、node3 649795、四端口；key_count 20000、evicted 0；每段 39.06GiB；bench `2d8509f0…`；源码 v3；未删数据、未新建 cid。**
+
 ## 0. 一句话
 
 **用户要 1w keys；先把唯一 key 从 5,000 补到 10,000（或从头写 10k），验证 `--num_keys=10000` 读 failed=0，再跑 v3 六段拆分 CV/忙等 3 对。**
@@ -12386,6 +12412,123 @@ export SPDK_URMA_EID_INDEX=1
 - 不重启 target/master/etcd；若写入必须重启 ⇒ 停手回报。
 - 不 kill 他人进程；不删数据。
 - 产物 `run/nof208_*.txt`（≤3 个、每个 ≤1MB）与 `run/nof208_segments.csv`；原始日志留测试机。
+
+---
+
+# NOF-209（**v4 pre-gap 打点 + 重编 + CV/忙等 3 对** · 需改码/重编 · 2026-12-04 10:46 派）
+
+## 0. 一句话
+
+**NOF-208 已证明补丁收益 100% 在 caller `publish_to_observe`，worker/get_result 全 0；剩余「多等」在 `pre_roundtrip_gap`。这一单应用 v4，新增 `wait_start → worker_dequeue → first_submit → callback_start` 三个时间戳，测唤醒①/worker 调度。**
+
+## 1. 前置（先核，缺一停手）
+
+| 项 | 期望 |
+|---|---|
+| 源码 | v3（v2.2 + v3）；`git status --short` 只应有既有 v2.2/v3 改动 |
+| bench | `2d8509f0…`；`strings \| grep -c MC_NOF_WAIT_BREAKDOWN` ≥1 |
+| master | `plain_nof197`（817852），10,000 唯一 key / 20,000 对象 |
+| target | node4 817599、node3 649795，null bdev |
+
+**⇒ 环境不在 ⇒ 停手回报；本单不写数据、不重建。**
+
+## 2. 补丁与应用
+
+- 补丁：`第六阶段_客户端开销优化/补丁_NoF前段拆分_v4_2026-12-04.diff`
+- 说明：`第六阶段_客户端开销优化/补丁说明_NoF前段拆分_v4_2026-12-04.md`
+- 应用：
+
+```bash
+cd <Mooncake 源码根>
+git apply --check <v4 补丁>
+git apply <v4 补丁>
+git apply --stat <v4 补丁>         # 必须 3 files, +53/-3（相对 v3）
+```
+
+**⇒ 不要用 `git diff --stat` 对 HEAD 判断**：会含 v2.2（+101/−9）与 v3（+143/−3）。
+
+- 编译 `stress_cluster_bench`；报进度、不接 tail；失败贴前后 20 行。
+- 验收：新 bench md5 ≠ `2d8509f0…`；`strings | grep -c MC_NOF_WAIT_BREAKDOWN` ≥1。
+
+## 3. 测试矩阵（2 配置 × 3 遍 = 6 次读）
+
+```bash
+export MC_NOF_WAIT_BREAKDOWN=1
+export MC_HIFREQ_LOG_SAMPLE_RATE=0.1
+export MC_NOF_SUBMIT_CHUNK_BYTES=4194304
+export SPDK_URMA_MAX_IO_SIZE=8388608
+export SPDK_URMA_EID_INDEX=1
+# DIAG 关；不设 MC_STORE_TRANSFER_DIAG / SPDK_URMA_STAGE_TRACE_US / MC_NOF_SLOW_TRACE_THRESHOLD_US
+```
+
+| 组 | `MC_NOF_POLL_USE_CV` | 遍数 |
+|---|---|---|
+| CV | **1** | 3 |
+| 忙等 | 不设（=0） | 3 |
+
+- `--num_keys=10000`；严格交替 CV1→BUSY1→CV2→BUSY2→CV3→BUSY3。
+- 每遍约 4s，sleep 5，超时 600s；每遍前按 comm 判残留=0。
+
+## 4. 记录
+
+在 v3 六段之外新增：
+
+| 字段 | 含义 |
+|---|---|
+| `wait_to_dequeue_us` | `worker_dequeue − wait_start`：唤醒① + worker 调度；**允许为负**（worker 先取走 task） |
+| `dequeue_to_first_submit_us` | `first_submit − worker_dequeue`：worker setup + QoS |
+| `first_submit_to_callback_us` | `callback_start − first_submit`：roundtrip + completion dispatch |
+| `full_total_us` | `wait_end − wait_start`：整个 wait 窗口 |
+
+同时保留 v3 六段：`cb_prepare_us` / `set_completed_us` / `publish_to_observe_us` / `observe_to_get_result_us` / `get_result_us` / `after_get_result_us`。
+
+每臂每遍：n / mean / p50；两臂逐段差 + 配对差中位。`completion_wait_us=-1` 正常，用 `full_total_us` 闭合。
+
+## 5. 输出（核心）
+
+两棵完整 wait 树（CV / 忙等）：
+
+```text
+full_total_us
+├─ wait_to_dequeue_us            唤醒① + 调度
+├─ dequeue_to_first_submit_us    worker setup + QoS
+├─ first_submit_to_callback_us   roundtrip + completion dispatch
+├─ cb_prepare_us
+├─ set_completed_us
+├─ publish_to_observe_us
+├─ observe_to_get_result_us
+├─ get_result_us
+└─ after_get_result_us
+```
+
+**⇒ 另给逐段配对差表（3 对 + 中位 + 方向）。**
+
+## 6. 判据
+
+1. 新增字段全有，`nof_wait_breakdown` 行数 ≥500/遍；否则停手回报。
+2. 闭合：九段之和 vs `full_total_us` 差 ≤2µs；`full_total_us` 不为 -1。
+3. **指出最大段**：
+   - `wait_to_dequeue` 大 ⇒ 唤醒①/调度；
+   - `dequeue_to_first_submit` 大 ⇒ worker setup/QoS；
+   - `first_submit_to_callback` 大 ⇒ roundtrip/传输，不是客户端开销。
+4. `wait_to_dequeue` 负值合法：给出负值占比与分布，**不得截断为 0**。
+5. 两臂同一分段差 >2µs 时如实上报。
+
+## 7. 回执必答（第一行）
+
+- 补丁 `+53/−3` 是否命中；编译是否成功；新 bench md5；strings 是否命中。
+- 6 次是否全 rc=0 / failed=0；每遍 `nof_wait_breakdown` 行数。
+- 两棵完整 wait 树 + 逐段配对差。
+- 最大段与解读（唤醒① / worker setup / roundtrip）。
+- `wait_to_dequeue` 负值占比与分布。
+- 有无缺字段 / 日志爆量 / 闭合偏差。
+
+## 8. 边界
+
+- 只改代码、重编；不写数据、不重启 target/master/etcd。
+- 不 kill 他人进程；环境不在则停手。
+- 编译报错贴完整错误，不自行改补丁。
+- 产物 `run/nof209_*.txt`（≤3 个、每个 ≤1MB）与 `run/nof209_segments.csv`；原始日志留测试机。
 
 ---
 
