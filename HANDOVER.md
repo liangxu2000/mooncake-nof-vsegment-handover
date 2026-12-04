@@ -105,7 +105,19 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**无 —— NOF-209 已完成（2026-12-04 11:04，九段拆分成立）**。传输 `first_submit_to_callback` 占 **76–82%**；`publish_to_observe` CV **4.81** → 忙等 **0.01**（配对中位 5.06，3/3）；`wait_to_dequeue` 2.90/4.08、`dequeue_to_first_submit` 1.62/2.08 是剩余客户端项（约 **4.5–6.2µs**），忙等略高。**客户端开销线建议收口**；若要继续，唯一候选 v5：worker 短空闲 spin（50µs）。
+- 当前任务：**NOF-210 待执行（2026-12-04）——只读解析 NOF-209 日志，补出 v4 同 run 的 `read_us`，与九段 join，给出 CV/忙等真实客户端开销；不重跑、不改码、不动环境**。
+  - 目标：回答“v4 这一 run 里，`read_us` 到底是多少；`read_us − first_submit_to_callback`（同 run 客户端非传输开销）是多少”，不再用跨 run 的 58.35/51.79 估算。
+  - 输入：node2 `/tmp/nof209_{CV1,BUSY1,CV2,BUSY2,CV3,BUSY3}.log`（已存在，约 12.9MB/份）。
+  - 步骤：
+    1. 每份日志统计 `get_into_breakdown` 行数；打印首条完整行，确认含 `read_us`、`trace_id`（或可用的 join key）。
+    2. 统计 `nof_wait_breakdown` 行数，确认同样的 `trace_id`。
+    3. 若两边都有 `trace_id`：按 trace_id join，逐条算 `read_us`、`full_total_us`、`first_submit_to_callback_us`、`read_us − first_submit_to_callback_us`（客户端非传输）、`read_us − full_total_us`（prepare+submit+unattr）。
+    4. 若无 `trace_id`/无法 join：退化为每份日志的独立均值/中位（`read_us` 与 `full_total` 分别统计），明确标注“未 join”。
+    5. 输出每 run 的 mean/median/p50/p90；CV 与忙等按 run 对（CV1−BUSY1…）算配对差的 median 与方向。
+    6. 闭合检查：`read_us − first_submit_to_callback` 与 `prepare + submit + wait 非传输 + unattr` 是否同量级；差值如实标注。
+  - 停手条件：`get_into_breakdown` 为 0，或缺 `read_us`/join key；停手回报，**不擅自补跑**，由开发侧决定是否加一版同时打 `get_into_breakdown` 与 `nof_wait_breakdown` 的补测。
+  - 产物：`nof210_readus_join.txt`（原始行 + 统计）、`nof210_readus.csv`（每 run 一行）。
+- 历史：**NOF-209 已完成（2026-12-04 11:04，九段拆分成立）**。传输 `first_submit_to_callback` 占 **76–82%**；`publish_to_observe` CV **4.81** → 忙等 **0.01**（配对中位 5.06，3/3）；`wait_to_dequeue` 2.90/4.08、`dequeue_to_first_submit` 1.62/2.08 是剩余客户端项（约 **4.5–6.2µs**），忙等略高。**客户端开销线建议收口**；若要继续，唯一候选 v5：worker 短空闲 spin（50µs）。
 - 历史：**NOF-204 已完成（2026-12-03 19:41，第六阶段定论成立）**。trace 口径 3 对：**roundtrip CV 39.19 / 忙等 39.52，中位差 −0.14 ⇒ 传输层未动**；**多等 22.57 → 18.01，配对中位 2.96（3/3）**；unattr +1.12、submit +0.71 部分抵消，trace 口径 `read_us` 净 −2.60（噪声大，只作结构归因）。**补丁后不存在「唤醒②」**；正式对外用关 DIAG 的 6.49µs（NOF-202），结构解释用 trace 树。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-203 已完成（2026-12-03 19:24，第六阶段补丁画像成立）**。开 DIAG+rate0.1 同口径 5 对：`completion_wait` 配对中位 **−6.30µs**（4/5；剔除 BUSY5 后 −6.34，4/4），`read_unattributed_us` +0.73 部分抵消，`read_us` 净 **−5.50**（剔除后 −5.57）；`nof_submit`/`nof_prepare` 不变。**roundtrip/多等在本口径不可得**（breakdown 无字段、`URMA_SLOW_IO`=0），NOF-187 的 38.72/17.89 是跨 trace 口径拼接值，**不得再当同口径基线**。环境末态：master 817848 + node4 target 817599 + node3 target 649795 + 10000 keys，bench `2cea4593`、源码 v2.2 未动。
 - 历史：**NOF-202 已完成（2026-12-03，第六阶段正式结案）**。关诊断口径下 **v2.2 忙等 vs CV：`read_us` 配对差中位 6.49µs、5/5 方向一致**（剔除对 CV 最有利的 CV1 后 5.88µs、4/4）；bench `2cea4593…`、源码 v2.2（+101/−9）、`MC_NOF_POLL_USE_CV=1` 可回退。环境（文档记录）：master `plain_nof197` + node4 target 817599 + node3 target 649795 + 10000 keys。
