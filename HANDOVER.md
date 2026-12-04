@@ -105,27 +105,17 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-212 待执行（2026-12-04）——同会话量 v4 插桩税（`MC_NOF_WAIT_BREAKDOWN=0/1`），判断 v4 段能否直接当 clean 拆解；不改码、不重编、不写数据**。
-  - 目标：同一会话、同一 bench、同一数据，CV/忙等各做 3 对“flag off vs on”，量 `read_us` 的差 = v4 插桩税；若税 ≤1µs，v4 段可直接当 clean 拆解；若 >1µs，停手，开发侧另做轻量采样补丁（ring buffer，不逐 read 打日志）。
-  - 环境：10k keys、null bdev、v4 源码/bench `ec722102…`；DIAG 关、trace 关；只切 `MC_NOF_WAIT_BREAKDOWN`。
+- 当前任务：**NOF-212（修订）待执行（2026-12-04）——同会话扫 v4 采样率，找“税 ≤1µs 且样本 ≥200”的 clean 拆解档位；不改码、不重编、不写数据**。
+  - 背景：NOF-210 的 v4 段（rate 0.1）`read_us` 61.03/59.28，比 clean 58.35/51.79 高约 +2.7/+7.5µs；不能直接当 clean。先降日志率，看税是否可忽略。
+  - 条件：三档 `MC_NOF_WAIT_BREAKDOWN=0`（off）、`=1 + MC_HIFREQ_LOG_SAMPLE_RATE=0.1`、`=1 + rate=0.01`；CV/忙等各 3 遍，共 18 次读；每遍 10k。
   - 步骤：
-    1. §1 环境核查：master/targets/四端口/10k 读 failed=0；bench md5；strings 命中 `MC_NOF_WAIT_BREAKDOWN`；无残留 bench。
-    2. 12 次读：CV-off1→CV-on1→BUSY-off1→BUSY-on1→…×3；每遍 10k 读。
-    3. 每 run 取 `read_us` mean/p50/p90；off/on 按 run 对算配对差 median 与方向。
-    4. 若 on 臂 `nof_wait_breakdown` 行数 <500，标注覆盖不足；仍可给 read_us 税。
-  - 停手：环境不满足、或 on 臂无 `nof_wait_breakdown`；停手回报，不猜。
+    1. §1 环境核查：master/targets/四端口/10k 读 failed=0；bench md5；strings 命中开关；无残留 bench。
+    2. 18 次读按 off→0.1→0.01 交替，CV/忙等各自成对；每遍 10k。
+    3. 每 run 取 `read_us` mean/p50/p90；分别算 0.1 vs off、0.01 vs off 的配对差 median 与方向；统计 0.01 的 `nof_wait_breakdown` 行数。
+    4. 判据：选“税 ≤1µs 且样本 ≥200”的最低档；若 0.01 仍 >1µs 或样本 <200，停手，开发侧做 v5 采样补丁（ring buffer，不逐 read 日志）。
+  - 停手：环境不满足；或三档都无法同时满足“税 ≤1µs + 样本 ≥200”；停手回报。
   - 产物：`nof212_v4tax.txt`、`nof212_v4tax.csv`（每 run 一行）。
-- 暂缓：**NOF-211（trace+v4）暂不执行**——它测的是两个插桩量的差，不是 clean 拆解；等 NOF-212 结果后再决定是否需要。以下为 NOF-211 任务书记录：
-  - 目标：在同一遍读里同时拿到 `roundtrip_us`（trace）和 `first_submit_to_callback_us`（v4），拆出 roundtrip 之外的 submit 点开销 + completion dispatch；不再用跨 run 的 38.00 vs 39.19 比较。
-  - 环境：10k keys、null bdev、v4 源码/bench（当前 `ec722102…`）；`SPDK_URMA_STAGE_TRACE_US=1` + `MC_NOF_WAIT_BREAKDOWN=1`，DIAG 关；CV/忙等各 3 遍严格交替。
-  - 步骤：
-    1. §1 环境核查：master/targets/四端口/10k 读 failed=0；bench md5；`strings` 同时命中 `MC_NOF_WAIT_BREAKDOWN` 与 `SPDK_URMA_STAGE_TRACE_US`；无残留 bench。
-    2. 探针 1 遍 CV：确认 `URMA_SLOW_IO` 有 `roundtrip_us`、`nof_wait_breakdown` 有 `first_submit_to_callback_us`、`get_into_breakdown` 有 `read_us`；确认 join key（优先 `trace_id`；没有则用 T1/batch=1 的顺序对齐，并写明方法）。
-    3. 六次读 CV1→BUSY1→CV2→BUSY2→CV3→BUSY3；每遍 10k 读；trace 日志约 13MB/遍，先查磁盘余量。
-    4. 逐 read 算：`roundtrip_us`、`first_submit_to_callback_us`、`submit_plus_dispatch = fsc − roundtrip`、`full_total_us`、`read_us`；若 `fsc − roundtrip` 出现负值，如实统计并解释（起止点/对齐误差），不截断。
-    5. 输出每 run/每臂 mean/median/p50/p90；CV−BUSY 按 run 对算配对差 median 与方向。
-  - 停手：`URMA_SLOW_IO` 无 `roundtrip_us`、或三类行无法对齐、或磁盘不足；停手回报，不猜、不补跑。
-  - 产物：`nof211_combined.txt`（原始样例行 + 统计 + 对齐方法）、`nof211_combined.csv`（每 run 一行）。
+- 历史：**NOF-211 已停手（2026-12-04）——三类行无法逐条对齐**。`URMA_SLOW_IO` 格式串无 `trace_id`（0 命中）；日志拼接 2929 条；位置/时钟对齐均无判别力（±2 offset 的 p50 差都是 1，负值 11.6–12.7%）。按停手条件未跑六次矩阵。分布级参考：`fsc mean 41.23 − roundtrip mean 39.08 ≈ +2.15µs`（前缀子集 +1.07，p50 +1.0），但非逐条配对，**不作为结论**。**不采用**：① 分布级相减六次矩阵（不能给 clean 段）；② SPDK 加 trace_id（重编成本高、收益仅 ~1–2µs）。**结论：roundtrip 的纯传输值只能当参考；client 开销用 `first_submit_to_callback` 包络即可。**
 - 历史：**NOF-210 已完成（2026-12-04，同 run join 100%）**。同 run `read_us` CV **61.03** / 忙等 **59.28**；客户端非传输 **23.03 / 21.46**；`publish_to_observe` +5.06（3/3），但被 wait 外 +1.84、`wait_to_dequeue` +0.39 抵消，净 +3.17（2/3，噪声主导）。**v4 口径不可与非插桩 NOF-202 的 6.49µs 直接比；正式收益仍用 6.49。**
   - **更正**：NOF-210 的 `pre_gap = read_us − full_total` 是“wait 外”（prepare + submit + unattr），**不是** `wait_to_dequeue`；`wait_to_dequeue` 在 `full_total` 内。不要再把 11.05/12.89 当成 wait_start→dequeue 的间隙。
   - 同 run 分解（v4，mean）：CV `read_us 61.03 = wait 外 11.05 + full_total 49.98`；`full_total = transport 38.00 + wait 非传输 11.98`（`wait_to_dequeue 2.90 + dequeue 1.62 + publish 4.81 + 截断 2.64`）。忙等 `read_us 59.28 = wait 外 12.89 + full_total 46.39`；`full_total = transport 37.82 + wait 非传输 8.57`（`wait_to_dequeue 4.11 + dequeue 2.09 + publish 0.01 + 截断 2.36`）。
