@@ -30,20 +30,33 @@ NoF VSegment 从“单 target 比 plain 慢约 2.03×”做到“双 target 下 
 | 拓扑 | reader node2；master+etcd node4；target A node3 + target B node4；plain 只用 node4 |
 | vsegment | member_count=2；stripe=2MiB；extent=256GiB/member（逻辑 512GiB）；required_medium=nof；partitions=1 |
 
+### 1.1 三个关键配置层次
+
+| 层次 | targets | PSegments | vsegment 数 | member_count | stripe | extent / 数据 | 用途 |
+|---|---|---:|---:|---:|---|---|---|
+| 单 target 基线 | 1（node4 B） | 1 | 1 | 1 | 2MiB/4MiB（历史） | 早期 400-key 口径 | 早期 2.03× 对照 |
+| 双 target RAID 正式 | 2（node3 A + node4 B） | 2（1/target） | 1 | 2 | 2MiB | 256GiB/member，逻辑 512GiB，60k | NOF-127 正式 |
+| 独立 SSD 对照 | 2（node3 A + node4 B） | **22（11/target）** | 1 | **22** | 128KiB | 60k；每 key 32 child；每 PSegment 注册 512GiB | 第五阶段 RAID vs 独立 SSD |
+| RAID 对照臂 | 2（node3 A + node4 B） | 2（1/target） | 1 | 2 | 128KiB | 60k；每 key 32 child；RAID0 strip256KiB | 第五阶段同口径对照 |
+
+> 注：NOF-116/117 的双 target 用 50GiB/member（逻辑 100GiB）；NOF-127 正式用 256GiB/member（逻辑 512GiB）。60k/50G 阶段曾出现 3 个 vsegment（NOF-123），一整块 256GiB 后回到 1 个 vsegment。
+
 ---
 
 ## 2. 优化点总表
 
 | 阶段 / 时间 | 优化点 | 类型 | 做了什么 | 效果 | 提交 |
 |---|---|---|---|---|---|
-| Phase 4 / 2026-11-26 | **双 target（member_count=2）** | 环境/拓扑 | node3 A + node4 B 两个远端 target；4MiB key 拆 2×2MiB child 跨两个 target | 单 target 2.03× → NOF-116 1.215/1.109/1.058× → NOF-117 1.077/1.10× → NOF-124/126 达 parity | **否**（环境） |
+| Phase 4 / 2026-11-26 | **双 target（member_count=2）** | 环境/拓扑 | 2 targets（node3 A + node4 B）；2 PSegments（1/target）；1 vsegment；member_count=2；stripe=2MiB；4MiB key 拆 2×2MiB child | 单 target 2.03× → NOF-116 1.215/1.109/1.058× → NOF-117 1.077/1.10× → NOF-124/126 达 parity | **否**（环境） |
 | Phase 4 / 2026-11-26 | **一整块 extent=256GiB/member** | 配置 | 60k 全部装进 1 个 vsegment，逻辑 512GiB | 写入 60,000/0 failed；vsegments 全程 1；无 13–31MB full-state；读 extent 无显著影响 | **否**（配置） |
 | Phase 4 / 2026-11-26 | **etcd `--max-request-bytes=64MiB`** | 环境 | 解决 13.3MB full-state 超过默认 2MiB 的 ResourceExhausted | `ResourceExhausted` 12,588→0；后续 60k 写入 60,000/0 | **否**（环境） |
 | Phase 4 / 2026-11-30 | **capsule 必须 URMA** | 传输配置 | 对比 urma/tcp；tcp 在 128K 下显著劣化 | tcp 全面劣于 urma，且随拆细放大；正式环境固定 URMA | **否**（配置） |
-| Phase 5 / 2026-12-01~02 | **独立 SSD / 去 RAID 化** | 环境/拓扑 | 22 个 PSegment、独立 SSD 模式 vs RAID 模式 | 同口径 482.51 vs 563.63µs，**−14.4%**（方向性，跨 11.5h） | **否**（环境；未定案） |
+| Phase 5 / 2026-12-01~02 | **独立 SSD / 去 RAID 化** | 环境/拓扑 | 2 targets；独立 SSD：22 PSegments（11/target）、1 vsegment、member_count=22、stripe=128KiB；RAID 对照：2 PSegments、member_count=2、stripe=128KiB | 同口径 482.51 vs 563.63µs，**−14.4%**（方向性，跨 11.5h） | **否**（环境；未定案） |
 | Phase 6 / 2026-12-02~03 | **客户端完成等待 v2.2** | **Mooncake 代码** | `cv_.wait + notify_all` → `completion_ready_` release/acquire 忙等；timing 内联；`alignas(64)` | 关 DIAG 配对中位 **6.49µs**（5/5）；trace roundtrip 不变（−0.14µs） | **是 → PR #2** |
 | Phase 4~6 | v3/v4 打点 | 测量 | 九段时间戳、`MC_NOF_WAIT_BREAKDOWN` | 定位收益、说明 worker/get_result 不是瓶颈 | **否**（测量） |
-| Phase 2~4 | E0/E1、capsule、chunk/stripe/qpair 诊断 | 诊断 | 单 target 根因、chunk 64K/128K、q1/q4、stripe 2/4MiB | 确认 chunk/stripe/qpair 不是杠杆；capsule 必须 URMA；4MB target 主体是 data push | **否**（诊断） |
+| Phase 2~4 | E0/E1、capsule、chunk/stripe/qpair 诊断 | 诊断 | plain NoF；1 target B；null bdev；400/60k；4MiB 单包；chunk 64K/128K、q1/q4、stripe 2/4MiB | 确认 chunk/stripe/qpair 不是杠杆；capsule 必须 URMA；4MB target 主体是 data push | **否**（诊断） |
+
+> 关键条件（targets / PSegments / vsegment 数 / member_count / stripe / extent）见 1.1 与 3.x 的“关键条件”。
 
 ---
 
@@ -54,6 +67,13 @@ NoF VSegment 从“单 target 比 plain 慢约 2.03×”做到“双 target 下 
 **问题**
 
 单 target 下 vsegment 仍比 plain 慢约 **2.03×**；target W9 vseg ~250µs vs plain ~120µs，差距在 target 执行段/数据推送。
+
+**关键条件**
+
+- 单 target 基线：1 target B、1 PSegment、1 vsegment、member_count=1；
+- 双 target：2 targets（node3 A + node4 B）、2 PSegments（1/target）、1 vsegment、member_count=2、stripe=2MiB、每 key 2 child（2MiB）；
+- NOF-116/117：extent=50GiB/member（逻辑 100GiB）；NOF-127：extent=256GiB/member（逻辑 512GiB）；
+- plain：1 target B；vsegment 1 个；NOF-116/117 为 400 keys，NOF-127 为 60k。
 
 **做法**
 
@@ -83,6 +103,10 @@ NoF VSegment 从“单 target 比 plain 慢约 2.03×”做到“双 target 下 
 
 50G/3vseg 写入 60k 时创建第 2 个 vsegment，full-state 13–31MB，etcd 事务超限；写侧不稳定。
 
+**关键条件**
+
+- 2 targets；2 PSegments（1/target）；1 vsegment；member_count=2；stripe=2MiB；extent=256GiB/member；逻辑 512GiB；60k × 4MiB；不改码、不重启 target/etcd。
+
 **做法**
 
 - 60k × 4MiB = 234.375GiB；
@@ -108,6 +132,10 @@ NoF VSegment 从“单 target 比 plain 慢约 2.03×”做到“双 target 下 
 
 vsegment full-state 约 13.3MB，超过 etcd 默认 2,097,152B，`ResourceExhausted`；批大小 1024→64 无效，因为 full-state 是一条 OpLogEntry。
 
+**关键条件**
+
+- master+etcd node4；2 targets；NOF-123 为 50GiB/member，60k 时 vsegments=3；etcd 默认 2MiB → 64MiB；full-state 13.3MB。
+
 **做法**
 
 - 重启 etcd，加 `--max-request-bytes=67108864`（64MiB）；
@@ -132,6 +160,10 @@ vsegment full-state 约 13.3MB，超过 etcd 默认 2,097,152B，`ResourceExhaus
 
 NOF-163 的 60k 全梯度异常；NOF-164 判定为 capsule urma；对比 tcp 臂。
 
+**关键条件**
+
+- plain NoF；1 target B（node4）；null bdev；60k × 4MiB；4M→128K；trace20；E0/E1；capsule tcp vs urma；不是 vsegment。
+
 **效果**
 
 - tcp 全面劣于 urma，且随拆细放大：
@@ -149,21 +181,66 @@ NOF-163 的 60k 全梯度异常；NOF-164 判定为 capsule urma；对比 tcp �
 
 ### 3.5 独立 SSD / 去 RAID 化
 
-**做法**
+**测试条件（两臂共同）**
 
-- 22 个 PSegment，每个一盘，独立 SSD 模式；
-- 对比 RAID 模式（同 stripe=128K 口径）。
+- 拓扑：node2 客户端 + node3 target A + node4 target B，共 **2 个 target**；
+- 数据：60,000 × 4MiB；T1/batch1；sequential；warmup=128；qpairs=4；verify=false；
+- vsegment：**1 个 vsegment**；`stripe=128KiB`；`io_alignment=4096`；chunk=128KiB；
+- 每 key：**32 个 child（128KiB）**，每 child 1 个 NoF IO，每 key 32 IO；
+- EID：客户端 E1 + target E0；6 轮读；慢轮判据 `dur>40s`，两模式对称剔除。
 
-**效果**
+**RAID 模式（对照臂）**
 
-- 独立 SSD 482.51µs vs RAID 563.63µs，低 **14.4%**；
-- 两次会话方向一致，但两臂相隔 11.5h，属方向性结论；
-- 代价：重启等待 26–65s、22 次注册、节点不均 21:11；
-- 未定案，未提交。
+- 每节点：11 盘 → RAID0（strip 256KiB）→ 1 个 namespace（nsid=1）；
+- 注册：2 targets × 1 PSegment = **2 个 PSegment**；
+- vsegment：**member_count=2**；
+- 32 个 child 轮转给 2 个 member，各 16 个；
+- `nof_register` 每个 target 1 次，共 2 次。
+
+**独立 SSD 模式**
+
+- 每节点：11 盘 → 11 个 namespace（nsid=1~11）；
+- 注册：2 targets × 11 PSegment = **22 个 PSegment**；
+- 每个 PSegment 注册 512GiB；
+- vsegment：**member_count=22**；
+- 32 个 child 轮转给 22 个 member：前 10 个各 2 个，后 12 个各 1 个；
+- `nof_register` 22 次，反注册也是 22 次。
+
+**结果**
+
+| 模式 | 6 轮 P50 均值 | 剔除慢轮后 | spread | 说明 |
+|---|---:|---:|---:|---|
+| RAID 模式 | 596.63µs | **563.63µs** | 1.25% | r2、r5 慢轮 |
+| 独立 SSD 模式 | 498.01µs | **482.51µs** | 6.28% | r6 慢轮 |
+
+- 剔除慢轮后独立 SSD 低 **14.39%**；
+- 两次独立会话一致：NOF-179 −14.68%，本轮 −14.39%，差 0.29pp；
+- 最差轮对最差轮，独立 SSD 仍快 11%；
+- 但两臂相隔约 11.5h（独立 SSD 12/1 21:49，RAID 12/2 09:29），属**方向性结论**，不是精确定稿值。
+
+**关键 caveat（必须一起说）**
+
+- 两模式都被强制成 **32 child / 32 task**，目的是隔离“RAID 层有无”这个变量；
+- RAID 模式因此不在自己的最优配置：同一 RAID0 结构下，`stripe=2MiB` / 2 child 的 P50 是 **224.96µs**，远快于独立 SSD 的 482.51µs；
+- 所以 −14.4% 回答的是“**去掉 RAID 层本身带来多少差异**”，不是“实际部署哪种更快”；
+- 独立 SSD 为了用满 22 块盘，必须切成 32 个 task，task 数从 2 增到 32 本身约 +380µs（2.7 倍）。
+
+**代价**
+
+- 每次 target 重启后要等 **26–65s** 才能 attach；
+- 22 次注册 / 22 次反注册，任一 nsid 配错都会导致 vsegment 创建失败；
+- 节点间不均：32 child 分给 22 member，若顺序不交错，node3 拿 21 个、node4 拿 11 个（约 2:1）。
+
+**代码/配置**
+
+- 零代码改动；
+- SPDK `target_nvme_takeover.sh`：加 `-R 256` 是 RAID0，不加 `-R` 是每盘一个 namespace；
+- 客户端支持 nsid≠1 已由 NOF-167 验证；
+- vsegment 成员上限就是 PSegment 数，22 个可以组成 `member_count=22`。
 
 **结论**
 
-环境/拓扑优化，不是代码；要定稿需同时段双臂复测。
+环境/拓扑优化，不是代码；要精确定稿需同一时段双臂复测。
 
 ---
 
@@ -172,6 +249,10 @@ NOF-163 的 60k 全梯度异常；NOF-164 判定为 capsule urma；对比 tcp �
 **问题**
 
 4MiB plain 读的 `completion_wait` 里，`cv_.wait + notify_all` 的 futex/调度唤醒约 5µs；worker 侧还有 `make_unique` 堆分配。
+
+**关键条件**
+
+- plain 4MiB E1；10k keys；null bdev；1 target node4；T1；warmup128；qpairs4；DIAG/trace 关；v2.2 +101/−9；CV vs 忙等 5 对。
 
 **做法**
 
@@ -198,6 +279,8 @@ NOF-163 的 60k 全梯度异常；NOF-164 判定为 capsule urma；对比 tcp �
 ---
 
 ### 3.7 诊断结论（不是优化，但决定了优化方向）
+
+**关键条件**：plain NoF；1 target B；null bdev；400 keys（NOF-153）/60k（NOF-161/162）；4MiB 单包（chunk 4MiB/max_io 8MiB）；E0/E1；trace20。
 
 - 单 target 下 vsegment 2.03×，target W9 vseg 明显高于 plain；
 - 4MB 单包 target TOTAL 主体是 **data push / C2H**，不是 bdev；
@@ -230,6 +313,8 @@ NOF-163 的 60k 全梯度异常；NOF-164 判定为 capsule urma；对比 tcp �
 ### 5.1 E0 / E1：差距在 target URMA completion push
 
 E0/E1 是客户端 `SPDK_URMA_EID_INDEX=0/1` 的两个 EID 臂；target 保持 EID0。以下用 **4MiB 单包 + null bdev** 把干扰降到最低；这是诊断口径，不代表正式 NOF-127。
+
+**关键条件**：plain NoF；1 target B（node4）；null bdev；400 keys（NOF-153）或 60k（NOF-161）；4MiB 单包（chunk 4MiB / max_io 8MiB）；T1；qpairs4；E0/E1；diag-on 或 trace20。
 
 **NOF-153 / 4MiB 单包（400 keys，diag-on）**
 
@@ -268,6 +353,8 @@ E0/E1 是客户端 `SPDK_URMA_EID_INDEX=0/1` 的两个 EID 臂；target 保持 E
 
 **4MiB 单包成立**
 
+**关键条件**：plain NoF；1 target B；null bdev；400 keys（NOF-153）/60k（NOF-162）；chunk 4MiB；max_io 8MiB；T1；qpairs4；E0/E1；trace20。
+
 - 400 keys 写：`write_ops=400`、`write_bytes=1,677,721,600=400×4MiB`；
 - 读每遍 `read_ops≈528`（400 keys + 128 warmup），没有 12,800（32×400）；
 - 客户端 `sub_ios=1 / blocks=8192`；target `capsule splits=0`；
@@ -294,6 +381,8 @@ E0/E1 是客户端 `SPDK_URMA_EID_INDEX=0/1` 的两个 EID 臂；target 保持 E
 
 **NOF-155 / NOF-158**
 
+**关键条件**：plain NoF；1 target B；null bdev；60k × 4MiB；T1；trace20；4M/2M/1M/512K/256K/128K；E0/E1；128K 时每 key 32 IO。
+
 | 指标 | 4M（单包） | 128K（32 IO/key） | 结论 |
 |---|---:|---:|---|
 | target 单 IO E0 | 88.6µs | 37.5µs | 单 IO 变快 |
@@ -310,6 +399,8 @@ E0/E1 是客户端 `SPDK_URMA_EID_INDEX=0/1` 的两个 EID 臂；target 保持 E
 ---
 
 ### 5.4 TCP vs URMA：capsule 必须 URMA
+
+**关键条件**：plain NoF；1 target B（node4）；null bdev；60k × 4MiB；trace20；4M→128K；E0/E1；capsule tcp vs urma；不是 vsegment。
 
 **roundtrip mean（NOF-164）**
 
@@ -335,6 +426,8 @@ E0/E1 是客户端 `SPDK_URMA_EID_INDEX=0/1` 的两个 EID 臂；target 保持 E
 ---
 
 ### 5.5 最终 read_us 拆解
+
+**关键条件**：plain 4MiB E1；10k keys；null bdev；1 target；T1；warmup128；qpairs4；clean=DIAG/trace 关；trace=NOF-204；v4=NOF-209/210（DIAG 关，九段打点）。
 
 #### Clean 口径（NOF-202，DIAG/trace 关，10k）
 
