@@ -105,17 +105,13 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-213 待执行（2026-12-04）——第七阶段代码提交第一步：只读盘点 Mooncake / SPDK 两棵源码树，确认生产改动、目标分支和 PR 基准；不改码、不编译、不重启、不写数据**。
-  - 目标仓库：SPDK `yyyuanhao426-hash/spdk @ urma_enable_v4`；Mooncake `LeeJace993/Mooncake @ mooncake-vesegment`。两边都走 fork + feature 分支 + PR，禁止直接 push 目标分支。
-  - 定位源码树：Mooncake 优先 `/home/yin/nof/mooncake-vesegment`（HANDOVER 记录）；SPDK 从 Mooncake 构建的 CMakeCache（`SPDK_DIR`/`SPDK_ROOT`）或 `ldd`/构建日志定位，报告实际路径。
-  - 对每棵树采集：
-    1. `git remote -v`、`git branch --show-current`、`git rev-parse HEAD`；
-    2. `git status --short`、`git diff --stat`、未跟踪文件（排除 build/ 和日志）；
-    3. `git log --oneline -10`；
-    4. `git ls-remote` 查目标分支 HEAD，记录本地 HEAD 与目标 HEAD 的关系（祖先/分叉，用 `git merge-base --is-ancestor`）。
-  - 分类：生产代码 / 测量打点（`MC_NOF_WAIT_BREAKDOWN`、`nof_wait_breakdown`、v3/v4）/ 脚本 / 文档 / 环境配置；`git diff` 存 `/tmp/nof213_{mooncake,spdk}.diff`，正文只给 stat + 分类。
-  - 停手：找不到源码树、目标 remote 不可达、或 diff 无法分类；停手回报，不猜。
-  - 产物：`nof213_inventory.txt`、`nof213_inventory.csv`。
+- 当前任务：**NOF-214 待执行（2026-12-07）——返回 SPDK 3 文件 diff 与 Mooncake 生产 diff，供 PR port；只读、不改码、不回传大文件**。
+  - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
+  - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
+  - B 段（node2 Mooncake）：返回生产代码 diff，剔除 v3/v4 打点（`MC_NOF_WAIT_BREAKDOWN`、`nof_wait_breakdown`、九段时间戳）和脚本/环境改动；说明 NOF-213 分类里“prod 22 行”具体是哪些文件/哪几行，是否就是 v2.2。
+  - 安全：**不要碰 `/home/l00955908/mooncake/Mooncake`，不要复述或使用其 remote URL 里的明文 token**；该 token 由用户吊销。
+  - 产物：`nof214_spdk.diff`、`nof214_mooncake_prod.diff`、`nof214_summary.txt`。
+- 历史：**NOF-213 已完成（2026-12-07）**。Mooncake bench 树（node2）是 `wangyuqi0429/Mooncake @ supercache-snapshot @ aadab95`，浅克隆，3 文件 `+292/−10`（meas 108 / prod 22 / other 172），与目标 `7010f12` 分叉（merge-base `95d8ef0`，target +32 / local +16）；目标树（node3）是 `LeeJace993/Mooncake @ mooncake-vesegment @ be10be29`，目标 `7010f12` 的干净祖先（target +80），只有 etcd go.mod/go.sum 改动。SPDK：node2 只有头文件+预编译库，真源码在 node3 `bd5ee124`（父 `e12b7cb`，3 文件 `+285/−1`），`libspdk_nvme.a` md5 与 node2 在用库一致；Windows 侧确认 `e12b7cb` 是 `urma_enable_v4 @ dec6309` 的祖先（领先 31 提交）。**安全**：node2 一棵无关旧树 `liangxu2000/Mooncake feature/drainjob-local-disk` 的 remote URL 内嵌明文 GitHub PAT，未复述；需用户吊销并轮换。
 - 历史：**NOF-212 已收口（2026-12-04）——客户端开销线结束，不再执行采样率扫描**。用户决定到此为止；正式收益仍用 NOF-202 的 6.49µs。
 - 历史：**NOF-211 已停手（2026-12-04）——三类行无法逐条对齐**。`URMA_SLOW_IO` 格式串无 `trace_id`（0 命中）；日志拼接 2929 条；位置/时钟对齐均无判别力（±2 offset 的 p50 差都是 1，负值 11.6–12.7%）。按停手条件未跑六次矩阵。分布级参考：`fsc mean 41.23 − roundtrip mean 39.08 ≈ +2.15µs`（前缀子集 +1.07，p50 +1.0），但非逐条配对，**不作为结论**。**不采用**：① 分布级相减六次矩阵（不能给 clean 段）；② SPDK 加 trace_id（重编成本高、收益仅 ~1–2µs）。**结论：roundtrip 的纯传输值只能当参考；client 开销用 `first_submit_to_callback` 包络即可。**
 - 历史：**NOF-210 已完成（2026-12-04，同 run join 100%）**。同 run `read_us` CV **61.03** / 忙等 **59.28**；客户端非传输 **23.03 / 21.46**；`publish_to_observe` +5.06（3/3），但被 wait 外 +1.84、`wait_to_dequeue` +0.39 抵消，净 +3.17（2/3，噪声主导）。**v4 口径不可与非插桩 NOF-202 的 6.49µs 直接比；正式收益仍用 6.49。**
