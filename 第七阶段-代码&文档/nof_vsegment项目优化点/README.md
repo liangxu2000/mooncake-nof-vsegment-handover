@@ -225,7 +225,212 @@ NOF-163 的 60k 全梯度异常；NOF-164 判定为 capsule urma；对比 tcp �
 
 ---
 
-## 5. 代码 / 环境 / 补丁清单
+## 5. 关键结果补充
+
+### 5.1 E0 / E1：差距在 target URMA completion push
+
+E0/E1 是客户端 `SPDK_URMA_EID_INDEX=0/1` 的两个 EID 臂；target 保持 EID0。以下用 **4MiB 单包 + null bdev** 把干扰降到最低；这是诊断口径，不代表正式 NOF-127。
+
+**NOF-153 / 4MiB 单包（400 keys，diag-on）**
+
+| 项 | E0 | E1 | E0−E1 |
+|---|---:|---:|---:|
+| target TOTAL（parse→rsp） | 88.6µs/IO | 33.4µs/IO | **+55.2** |
+| push JFC wait（C2H） | 86.9 | 31.7 | **+55.2（100%）** |
+| W9 exec→cpl（null） | 0.91 | 0.78 | +0.13 |
+| W4a parse | 0.20 | 0.20 | ~0 |
+| W7 post WR | 0.21 | 0.20 | ~0 |
+| W10 send rsp | 0.32 | 0.33 | −0.01 |
+
+- E0/E1 的差 **100% 在 target 侧 URMA completion push（push JFC wait）**；
+- 客户端 query 两侧均 109µs；`wait − drain` 残差 22/23µs；客户端逻辑没有解释这 55µs；
+- `completion_wait` 121 vs 66、`poll_calls` 187 vs 74 是 target push 快的结果，不是原因；
+- 端到端 P50：diag-on **249.4 / 203.5µs（0.816）**；diag-off **219.4 / 179.3µs（0.817）**。
+
+**NOF-161 / 60k + 4M + trace20**
+
+| 项 | E0 | E1 |
+|---|---:|---:|
+| target TOTAL | 88.0µs/IO | 32.5µs/IO |
+| push JFC | 86.8 | 31.3 |
+| trace rx→data_cpl | 88.04 | 32.55 |
+| data_us | 86 | 31 |
+| outside_us | 7 | 7 |
+| bdev_us | 0.33 | 0.33 |
+| client P50（trace-on） | 254.7µs | 188.3µs |
+
+- trace-on 比 trace-off 高 +16.6/+12.0µs，属 trace 税；
+- 结论：**E1 的 18% 优势在 target/URMA push，不在 Mooncake 客户端、不在 SSD、不在 W9**；Mooncake 无法优化，E1 是部署/URMA 侧旋钮。
+
+---
+
+### 5.2 4MiB 单包与 roundtrip
+
+**4MiB 单包成立**
+
+- 400 keys 写：`write_ops=400`、`write_bytes=1,677,721,600=400×4MiB`；
+- 读每遍 `read_ops≈528`（400 keys + 128 warmup），没有 12,800（32×400）；
+- 客户端 `sub_ios=1 / blocks=8192`；target `capsule splits=0`；
+- `MC_NOF_SUBMIT_CHUNK_BYTES=4194304` + `SPDK_URMA_MAX_IO_SIZE=8388608`。
+
+**roundtrip 实测（NOF-162，60k，4M，trace20）**
+
+| 项 | E0 | E1 | Δ |
+|---|---:|---:|---:|
+| roundtrip p50 | **95.00µs** | **39.00µs** | −56.00 |
+| roundtrip mean | 94.74 | 38.71 | −56.03 |
+| target_us | 88.00 | 32.00 | −56.00 |
+| outside_us | 7.00 | 7.00 | 0 |
+| `roundtrip − target − outside` | **0.00** | **0.00** | 0 |
+
+- 三遍各自 E0 95 / E1 39，无离群；p50≈p90，4MB 单 IO 几乎无长尾；
+- 客户端 `read_us` 150/80；`completion_wait` 132/68；P50 254.7/188.3；
+- `read_us − roundtrip` 55/41，是 NoF prepare/submit/unattributed 等客户端本地开销；
+- 客户端 P50 抖动来自 `wait 132/68`，不是 IO 本身。
+
+---
+
+### 5.3 拆包梯度：target 单 IO 变快，但每 key 串行累加变慢
+
+**NOF-155 / NOF-158**
+
+| 指标 | 4M（单包） | 128K（32 IO/key） | 结论 |
+|---|---:|---:|---|
+| target 单 IO E0 | 88.6µs | 37.5µs | 单 IO 变快 |
+| target 单 IO E1 | 33.4µs | 26.9µs | 单 IO 变快 |
+| 每 key target 串行累加 E0 | 88.6µs | **1200.8µs** | 13.7× |
+| 每 key target 串行累加 E1 | 33.4µs | **861.5µs** | 25.8× |
+| 端到端 P50 E0 | 231.7µs | 258.5µs | 不降反升 |
+| 端到端 P50 E1 | 181.2µs | 241.1µs | 不降反升 |
+
+- 5/6 尺寸复现 400-key 结论；512K E1 的 NOF-158 异常（49.0µs）在 NOF-159 回到 16.7µs，已撤回“512K 尺寸异常”；
+- **4M 单包是 T1 最优**；128K/32 IO 在偏差端，拆细不是 T1 优化；
+- 128K 下 target 单 IO E1 仍更快，但客户端 P50 会反转（排队/聚合），不能用 target 单 IO 代替端到端。
+
+---
+
+### 5.4 TCP vs URMA：capsule 必须 URMA
+
+**roundtrip mean（NOF-164）**
+
+| 尺寸 | tcp E0 | urma E0 | ΔE0 | tcp E1 | urma E1 | ΔE1 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4M | 135.85 | 94.16 | **+41.69** | 79.45 | 38.72 | **+40.73** |
+| 512K | 246.32 | 106.62 | +139.70 | 193.10 | 53.35 | +139.75 |
+| 128K | **403.32** | **129.28** | **+274.04** | **442.60** | **94.91** | **+347.69** |
+
+**outside（NOF-166，4/4 版，µs/IO mean）**
+
+| 尺寸 | E0 tcp | E0 urma | ΔE0 | E1 tcp | E1 urma | ΔE1 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4M | 40.75 | 7.00 | **+33.75** | 43.00 | 6.75 | **+36.25** |
+| 512K | 216.00 | 61.00 | +155.00 | 170.25 | 38.25 | +132.00 |
+| 128K | 329.00 | 100.00 | **+229.00** | 324.75 | 84.00 | **+240.75** |
+
+- target 侧也恶化：parse capsule **3.66 vs 0.16µs（22.9×）**、send rsp **6.18 vs 0.13µs（47.5×）**；parse+rsp 占 **29.8% vs 1.8%**；
+- 端到端 P50：128K E0 **697.5 vs 342.9**、E1 **802.1 vs 304.1**；
+- NOF-165 96 遍复测：tcp 劣化稳定，4M +36.48/+41.18、128K +293.89/+303.01；tcp 下 128K E1 反而慢于 E0，EID 对比失效；
+- **工程结论：本环境/该 SPDK 构建下 capsule 必须 URMA**；正式 NOF-127 不变。
+
+---
+
+### 5.5 最终 read_us 拆解
+
+#### Clean 口径（NOF-202，DIAG/trace 关，10k）
+
+| 臂 | read_us 中位 |
+|---|---:|
+| CV | 58.35µs |
+| 忙等 v2.2 | 51.79µs |
+| 配对中位差 | **6.49µs（5/5）** |
+
+#### trace 口径（NOF-204，3 对，trace 开）
+
+```text
+CV
+read_us 76.81
+├─ completion_wait 61.76
+│   ├─ roundtrip 39.19
+│   └─ 多等 22.57
+├─ read_unattributed 8.27
+├─ nof_submit 3.32
+└─ nof_prepare 3.46
+
+忙等 v2.2
+read_us 74.21
+├─ completion_wait 57.53
+│   ├─ roundtrip 39.52
+│   └─ 多等 18.01
+├─ read_unattributed 9.39
+├─ nof_submit 4.03
+└─ nof_prepare 3.26
+```
+
+- trace 会把 read_us 抬高约 18–22µs，只用于结构；
+- roundtrip 两臂中位差 −0.14µs，补丁不动传输层。
+
+#### v4 口径（NOF-209/210，10k，DIAG 关，九段打点）
+
+```text
+CV
+read_us 61.03
+├─ wait 外 11.05（prepare + submit + unattr）
+└─ full_total 49.98
+    ├─ first_submit_to_callback 38.00
+    └─ wait 非传输 11.98
+        ├─ wait_to_dequeue 2.90
+        ├─ dequeue_to_first_submit 1.62
+        ├─ publish_to_observe 4.81   ← 唤醒②
+        ├─ 亚 µs 0.01
+        └─ 截断 2.64
+
+忙等 v2.2
+read_us 59.28
+├─ wait 外 12.89
+└─ full_total 46.39
+    ├─ first_submit_to_callback 37.82
+    └─ wait 非传输 8.57
+        ├─ wait_to_dequeue 4.11
+        ├─ dequeue_to_first_submit 2.09
+        ├─ publish_to_observe 0.01
+        ├─ 亚 µs 0.00
+        └─ 截断 2.36
+```
+
+- v4 收益稳定项：`publish_to_observe` CV 4.81 → 忙等 0.01（配对 +5.06，3/3）；
+- worker `cb_prepare`/`set_completed`、`get_result` 六遍全 ~0，不是瓶颈；
+- v4 绝对值含插桩税，不能当 clean；clean 收益仍用 6.49µs。
+
+#### 历史 70.13 树（NOF-187，仅历史）
+
+```text
+read_us 70.13
+├─ completion_wait 56.61
+│   ├─ roundtrip 38.72
+│   └─ 多等 17.89   ← 整个 wait−roundtrip 桶，不是纯唤醒
+├─ read_unattributed 8.16
+├─ nof_submit 2.91
+└─ nof_prepare 2.45
+```
+
+- 这棵树的 roundtrip 38.72 是跨 trace 口径历史值，不是 NOF-187 当次实测；`17.89` 不是纯唤醒，**不能当最终同口径拆解**。
+
+---
+
+### 5.6 其他关键结果
+
+| 结果 | 内容 |
+|---|---|
+| 单 target → 双 target | 单 target 2.03×；双 target NOF-116 1.215/1.109/1.058×；NOF-117 1.077/1.10×；NOF-124 0.966×（P99 1.317×）；NOF-127 正式 1.034/1.040/1.046/1.371× |
+| 400-key 2× 不复现 | NOF-135/136：V400/P400 Avg 1.003×、P50 0.980×、P90 0.960×、P99 1.020×；旧 2× 来自旧 target 2142228 + 64MiB×25 vseg，不是 400-key 规模 |
+| q1 不采用 | V1 1.028× vs V4 1.041×，q1 只快 0.7–1.2%，小于轮间 spread；P99 1.345×，正式保持 q4 |
+| 轮间波动 | NOF-129 vsegment 10 轮 spread 12.7%、P99 30.8% >10%，仅诊断；NOF-130 同环境 plain 252.08 vs vseg 260.59 = 1.034×；target W9 vseg 39.6 vs plain 47.6，差距在客户端聚合/路径 |
+| P99 长尾 | NOF-127 P99 1.371×，属结构性；当前约束下无合法旋钮，未解决 |
+| 独立 SSD | 482.51 vs 563.63µs，−14.4% 方向性；未定案、未提交 |
+
+---
+
+## 6. 代码 / 环境 / 补丁清单
 
 | 类别 | 内容 | 是否提交 |
 |---|---|---|
@@ -240,7 +445,7 @@ NOF-163 的 60k 全梯度异常；NOF-164 判定为 capsule urma；对比 tcp �
 
 ---
 
-## 6. 未提交 / 实验 / 负面试点
+## 7. 未提交 / 实验 / 负面试点
 
 - 单 target：2.03×，已放弃；
 - chunk 64K/128K：不能消除差距；
@@ -254,7 +459,7 @@ NOF-163 的 60k 全梯度异常；NOF-164 判定为 capsule urma；对比 tcp �
 
 ---
 
-## 7. 参考文档
+## 8. 参考文档
 
 - `HANDOVER.md`（NOF-001~213 任务书/回执）
 - `工作汇总.md`（结论登记表、阶段收口）
