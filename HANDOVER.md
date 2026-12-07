@@ -105,7 +105,8 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-214 待执行（2026-12-07）——返回 SPDK 3 文件 diff 与 Mooncake 生产 diff，供 PR port；只读、不改码、不回传大文件**。
+- 当前任务：**无 —— 第七阶段任务 1（Mooncake 客户端开销优化 PR）已完成（2026-12-07）**。PR #2 https://github.com/LeeJace993/Mooncake/pull/2，**OPEN / MERGEABLE**，`+101/−9`，1 file；目标 `mooncake-vesegment @ 7010f12`；只含 v2.2，不含 v3/v4 打点。**任务 2（SPDK）暂缓；NOF-214 暂不执行，等用户确认是否提交 SPDK。**
+- 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
   - B 段（node2 Mooncake）：返回生产代码 diff，剔除 v3/v4 打点（`MC_NOF_WAIT_BREAKDOWN`、`nof_wait_breakdown`、九段时间戳）和脚本/环境改动；说明 NOF-213 分类里“prod 22 行”具体是哪些文件/哪几行，是否就是 v2.2。
