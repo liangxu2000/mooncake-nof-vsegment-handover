@@ -18700,9 +18700,9 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 | master | 新端口（例如 50058 / 9008），避免与 50056/9006 冲突 |
 | etcd | 独立前缀 `/cvm/vseg_nof215/`、`/oplog/vseg_nof215/` |
 | NoF PSegment | 1 个（node3 或 node4），容量取最小可用，优先 **64 MiB** 或现场对齐后的最小值；设备选择见 §4.0 |
-| vsegment | `required_medium=nof`、`member_count=1`、`member_extent_size=64MiB`、`stripe_size=4MiB`、`initial_vsegment_count=1`、`reserved_ratio=0`、`io_alignment=4096` |
+| vsegment | `required_medium=nof`、`initial_vsegment_count=1`、`reserved_ratio=0`、`io_alignment=4096`；模式与 member/key 数见 §4.0.1 |
 | master 参数 | `--default_kv_lease_ttl=1000`、`--nof_eviction_ratio=0.25`、`--cvm_segments_vsegment_exclusive=true` |
-| 数据 | 4 MiB × 16 keys（写满 64 MiB）；`--num_keys` 是每 segment，member_count=1 时 16 即 16 |
+| 数据 | 4 MiB/key；bdev_null 机制 16 keys，真 SSD RAID 32 keys，独立 SSD 22 keys（见 §4.0.1） |
 | OpLog | 先 `enable_oplog=false` 跑一轮，再用全新前缀 `enable_oplog=true` 跑一轮 |
 
 ### 4.0 目标设备：bdev_null vs 真 SSD
@@ -18723,16 +18723,35 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 
 真 SSD 隔离要求：
 
-- 使用独立 namespace，或在独立 LBA 段上 `nof_register` 64MiB 小 segment；
+- 使用独立 namespace，或在独立 LBA 段上 `nof_register` 小 segment；
 - 记录设备名/namespace/LBA 范围/block size；
 - 不碰现有 target、生产 namespace 和 60k 数据；
 - 跑完 `nof_unregister` 并确认 segment 清理，避免残留。
 
+#### 4.0.1 RAID 盘组 vs 独立 SSD
+
+| 模式 | 配置 | 写满判据 | 适用 |
+|---|---|---|---|
+| **RAID 盘组（首轮真 SSD 主选）** | 2 PSegments（1/target）；`member_count=2`；`member_extent_size=64MiB`；`stripe_size=2MiB`；1 vsegment；逻辑 128MiB | 32 × 4MiB；第 33 个失败 | 覆盖 2 个 member 的 range 释放；当前基线拓扑；搭建成本低 |
+| **独立 SSD（可选第二遍）** | 22 PSegments（11/target）；`member_count=22`；`member_extent_size=4MiB`；`stripe_size=128KiB`；1 vsegment；逻辑 88MiB | 22 × 4MiB；第 23 个失败 | 覆盖 22 个 member 的释放；更接近去 RAID 化方向；搭建重、变量多 |
+| 单 member（仅机制筛查） | 1 PSegment；`member_count=1`；`member_extent_size=64MiB`；`stripe_size=4MiB`；1 vsegment；逻辑 64MiB | 16 × 4MiB；第 17 个失败 | 只配 bdev_null 做控制面筛查，**不作为最终验收** |
+
+选择原则：
+
+1. **首轮真 SSD 用 RAID（member_count=2）**：它是当前基线拓扑，2 个 target 就能搭，且能验证“一个 vsegment 多个 member 全部释放”的基本正确性；如果只释放了第一个 member，这个用例会暴露。
+2. **独立 SSD（member_count=22）作为第二遍**：只有 RAID 通过后，或团队已确定把独立 SSD 作为生产方向时再做；它主要验证 22 个 member 的释放循环和 32 child/key 的布局，不是首轮必需。
+3. **单 member 只用于 bdev_null 机制筛查**：不能作为最终验收，因为它覆盖不到多 member 释放。
+4. 测试用的 `member_extent_size` 是缩小版（64MiB / 4MiB），生产是 256GiB/member；回执必须记录实际值，不能把测试配置当成生产配置。
+5. 如果 4MiB/64MiB 小于现场 NoF 注册的最小尺寸或块对齐要求，按现场最小值注册，并按“逻辑容量 / 4MiB”重新计算写满 key 数；回执写实际值。
+
 ### 4.1 写满
 
-1. 启动新 master，注册 1 个 NoF PSegment，确认 `VSegment Status: enabled=1, partitions_installed=1, vsegments=1`。
-2. 写 16 × 4 MiB keys；记录实际 extent/key 数。
-3. 写第 17 个 key，预期失败：writer 日志 `NO_AVAILABLE_HANDLE` 或 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`；master 日志出现 `VSegment NoF full ... scheduling NoF eviction`。
+1. 按 §4.0.1 启动对应模式，确认 `VSegment Status: enabled=1, partitions_installed=1, vsegments=1`：
+   - bdev_null：1 个 PSegment、member_count=1、16 keys；
+   - 真 SSD RAID：2 个 PSegment（1/target）、member_count=2、32 keys；
+   - 独立 SSD：22 个 PSegment（11/target）、member_count=22、22 keys。
+2. 写满对应 key 数（4 MiB/key）；记录实际 extent/key 数、member_count、stripe。
+3. 写下一个 key（第 17/33/23 个），预期失败：writer 日志 `NO_AVAILABLE_HANDLE` 或 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`；master 日志出现 `VSegment NoF full ... scheduling NoF eviction`。
 4. 记录失败瞬间 `/metrics`：
    - `mooncake_vsegment_nof_logical_used_bytes`
    - `mooncake_vsegment_allocated_bytes`
@@ -18744,7 +18763,7 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 1. 等待 > lease TTL（1s）+ 一个淘汰周期。
 2. 确认 master 日志 `action=evict_nof_media` 且 `evicted_count > 0`；不应持续 `nof_eviction_fail`。
 3. 确认 `/metrics` 的 `nof_logical_used` 下降、`formed_free` 上升。
-4. 重试第 17 个 key，预期成功；未淘汰 key verify 0 错，淘汰 key 按预期消失。
+4. 重试第 N+1 个 key（17/33/23），预期成功；未淘汰 key verify 0 错，淘汰 key 按预期消失。
 
 ### 4.3 泄漏与 OpLog
 
