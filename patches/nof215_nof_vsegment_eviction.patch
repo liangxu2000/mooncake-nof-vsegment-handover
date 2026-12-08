@@ -1,30 +1,3 @@
-From 0f157c9322c12a0cacf467d4d2c44d595d11a70c Mon Sep 17 00:00:00 2001
-From: liangxu <liangxu25@huawei.com>
-Date: Tue, 8 Dec 2026 11:27:52 +0800
-Subject: [PATCH] feat(nof): evict NoF vsegment objects when the pool is full
-
-- Trigger need_nof_eviction_ when TryVSegmentPutStart fails with
-  NO_AVAILABLE_HANDLE or VSEGMENT_STATIC_QUOTA_INSUFFICIENT for a NoF
-  profile; memory-medium profiles use need_mem_eviction_.
-- Teach NoFBatchEvict to select NoF vsegment replicas and release their
-  logical ranges through EraseReplicasWithCacheTotalAccounting /
-  ReleaseVSegmentReplicaState / ReleaseObject.
-- Add profile/medium/capacity queries to VSegmentService and ProfileNameOf
-  to VSegmentManager.
-- Add unit coverage for profile queries and a vsegment eviction/release
-  integration test.
-
-Signed-off-by: liangxu <liangxu25@huawei.com>
----
- mooncake-store/include/master_service.h       |   2 +
- .../include/vsegment/vsegment_manager.h       |   4 +
- .../include/vsegment/vsegment_service.h       |   8 ++
- mooncake-store/src/master_service.cpp         |  64 +++++++++--
- .../src/vsegment/vsegment_manager.cpp         |   8 ++
- .../src/vsegment/vsegment_service.cpp         |  33 ++++++
- mooncake-store/tests/vsegment_test.cpp        | 102 ++++++++++++++++++
- 7 files changed, 211 insertions(+), 10 deletions(-)
-
 diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
 index 88d9fde..8c16dcd 100644
 --- a/mooncake-store/include/master_service.h
@@ -281,7 +254,7 @@ index 80b5dc0..84dd500 100644
      std::function<std::set<std::string>()> provider) {
      std::vector<std::shared_ptr<VSegmentManager>> managers;
 diff --git a/mooncake-store/tests/vsegment_test.cpp b/mooncake-store/tests/vsegment_test.cpp
-index 36abbad..b4d127d 100644
+index 36abbad..ea97297 100644
 --- a/mooncake-store/tests/vsegment_test.cpp
 +++ b/mooncake-store/tests/vsegment_test.cpp
 @@ -2295,6 +2295,27 @@ TEST(VSegmentServiceTest, PartitionIndexDeduplicatesProfiles) {
@@ -312,7 +285,7 @@ index 36abbad..b4d127d 100644
  TEST(VSegmentServiceTest, OwnsPartitionPutAndViewLifecycle) {
      PartitionPhysicalQuotaSnapshot snapshot;
      snapshot.config_generation = 1;
-@@ -2873,6 +2894,87 @@ TEST(VSegmentIntegrationTest, OrdinaryPutReturnsAndCommitsVSegmentReplica) {
+@@ -2873,6 +2894,102 @@ TEST(VSegmentIntegrationTest, OrdinaryPutReturnsAndCommitsVSegmentReplica) {
      EXPECT_TRUE(loaded->replicas.front().is_vsegment_replica());
  }
  
@@ -335,6 +308,7 @@ index 36abbad..b4d127d 100644
 +    ASSERT_FALSE(overflow.empty());
 +
 +    const std::string partition_id = std::to_string(slot);
++    const UUID segment_id = generate_uuid();
 +    PartitionPhysicalQuotaSnapshot quota;
 +    quota.config_generation = 1;
 +    quota.default_profile = "default";
@@ -344,7 +318,10 @@ index 36abbad..b4d127d 100644
 +    profile.member_extent_size = 256;
 +    profile.stripe_size = 64;
 +    quota.profile_specs = {profile};
-+    quota.quotas = {{partition_id, "default", "nof", {{"segment-a", 0, 256}}}};
++    quota.quotas = {{partition_id,
++                     "default",
++                     "nof",
++                     {{UuidToString(segment_id), 0, 256}}}};
 +    auto vsegments = std::make_shared<VSegmentService>(quota);
 +    ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
 +              ErrorCode::OK);
@@ -353,9 +330,20 @@ index 36abbad..b4d127d 100644
 +    config.default_kv_lease_ttl = 50;
 +    MasterService master(config);
 +    master.SetVSegmentService(vsegments);
++    const UUID client = generate_uuid();
++    // TryVSegmentPutStart must resolve every vsegment member through the
++    // master's segment manager; a literal "segment-a" is not a UUID and
++    // resolves to zero members, which trips the invariant abort. Mount a
++    // real segment with a generated UUID, as the layout tests do.
++    Segment mounted;
++    mounted.id = segment_id;
++    mounted.name = "nof215-seg";
++    mounted.base = 0x400000;
++    mounted.size = 1 << 20;
++    mounted.te_endpoint = "10.0.0.1:12345";
++    ASSERT_TRUE(master.MountSegment(mounted, client).has_value());
 +    ReplicateConfig replicas;
 +    replicas.replica_num = 1;
-+    const UUID client = generate_uuid();
 +
 +    auto start = [&](const std::string& key) {
 +        tl::expected<std::optional<PutStartResult>, ErrorCode> started;
@@ -400,6 +388,3 @@ index 36abbad..b4d127d 100644
  TEST(VSegmentLayoutMasterTest, BatchAndSingleResponsesCarryResolvedLayouts) {
      const std::string key = "layout-master-batch";
      const auto& tenant = TenantId::Default();
--- 
-2.54.0.windows.1
-

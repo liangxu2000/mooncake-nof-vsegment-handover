@@ -18565,7 +18565,7 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 # NOF-215（**第九阶段：NoF VSegment 写满淘汰机制 编译+单测+node2/3/4 集成** · 需改码/重编 · 2026-12-08 派）
 
 > **PR #4 当前 Draft；代码未编译、未运行。本单只做验证，不改代码；失败回报，开发侧修。**
-> PR：`LeeJace993/Mooncake#4`；分支 `feat/nof-vsegment-eviction @ 0f157c9`；目标基线 `mooncake-vesegment @ 7010f12`。
+> PR：`LeeJace993/Mooncake#4`；分支 `feat/nof-vsegment-eviction @ 86274f8`（含 §3 崩溃修复）；目标基线 `mooncake-vesegment @ 7010f12`。
 > **2026-12-08 传输阻塞：node2/node3 SSH 被限流。不要继续 scp 24.5MB 子模块；优先 §1.1 的 handover 补丁（17KB）或 node4 内网中转。**
 
 ## 0. 一句话
@@ -18579,7 +18579,7 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 ```bash
 git fetch https://github.com/LeeJace993/Mooncake.git refs/pull/4/head:pr-4
 git checkout pr-4
-git rev-parse --short HEAD    # 必须是 0f157c9
+git rev-parse --short HEAD    # 必须是 86274f8
 ```
 
 **方式 B（fork 分支）**
@@ -18600,7 +18600,7 @@ git -C <mooncake_src> apply <handover>/patches/nof215_nof_vsegment_eviction.patc
 ```
 
 - 补丁在 handover 仓：`patches/nof215_nof_vsegment_eviction.patch`。
-- 若现有源码树不是 `7010f12` 系：拉一个独立 worktree（`7010f12`），再 cherry-pick `0f157c9`；不要污染现有生产 build 树。
+- 若现有源码树不是 `7010f12` 系：拉一个独立 worktree（`7010f12`），再 cherry-pick `0f157c9 86274f8`；不要污染现有生产 build 树。
 - 如果 `git apply`/cherry-pick 冲突：停手回报，不强行改。
 
 ### 1.1 SSH/scp 被限流时的传输 fallback（2026-12-08 更新）
@@ -18679,6 +18679,8 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 - 客户端重链必须遵循 HANDOVER 的构建硬规范：使用 `$D/build/spdk-e12b7cb-src/build/lib` 的 e12b7cb / wire v4 静态 SPDK 库，**禁止 `/usr/local/lib/libspdk_*.a`**（NOF-096）。
 
 ## 3. 单测
+
+> **2026-12-08 修复 §3 崩溃（86274f8）**：原用例用字面量 `"segment-a"`，`BuildVSegmentLayoutTable` 要求 UUID + 已挂载 segment，解析为 0 成员后命中基线 `abort()`。现改为生成 UUID 并 `MountSegment`，与 layout 测试一致；请重新编译后重跑本节。
 
 ```bash
 <build_dir>/mooncake-store/tests/vsegment_test \
