@@ -1,0 +1,405 @@
+From 0f157c9322c12a0cacf467d4d2c44d595d11a70c Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Tue, 8 Dec 2026 11:27:52 +0800
+Subject: [PATCH] feat(nof): evict NoF vsegment objects when the pool is full
+
+- Trigger need_nof_eviction_ when TryVSegmentPutStart fails with
+  NO_AVAILABLE_HANDLE or VSEGMENT_STATIC_QUOTA_INSUFFICIENT for a NoF
+  profile; memory-medium profiles use need_mem_eviction_.
+- Teach NoFBatchEvict to select NoF vsegment replicas and release their
+  logical ranges through EraseReplicasWithCacheTotalAccounting /
+  ReleaseVSegmentReplicaState / ReleaseObject.
+- Add profile/medium/capacity queries to VSegmentService and ProfileNameOf
+  to VSegmentManager.
+- Add unit coverage for profile queries and a vsegment eviction/release
+  integration test.
+
+Signed-off-by: liangxu <liangxu25@huawei.com>
+---
+ mooncake-store/include/master_service.h       |   2 +
+ .../include/vsegment/vsegment_manager.h       |   4 +
+ .../include/vsegment/vsegment_service.h       |   8 ++
+ mooncake-store/src/master_service.cpp         |  64 +++++++++--
+ .../src/vsegment/vsegment_manager.cpp         |   8 ++
+ .../src/vsegment/vsegment_service.cpp         |  33 ++++++
+ mooncake-store/tests/vsegment_test.cpp        | 102 ++++++++++++++++++
+ 7 files changed, 211 insertions(+), 10 deletions(-)
+
+diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
+index 88d9fde..8c16dcd 100644
+--- a/mooncake-store/include/master_service.h
++++ b/mooncake-store/include/master_service.h
+@@ -1713,6 +1713,8 @@ class MasterService {
+     void ReleaseVSegmentReplicaState(
+         const ObjectMetadata& metadata,
+         const std::function<bool(const Replica&)>& pred_fn);
++    // True when the replica is a vsegment on a NoF-medium profile.
++    bool IsNoFVSegmentReplica(const Replica& replica) const;
+     size_t EraseReplicasWithCacheTotalAccounting(
+         ObjectMetadata& metadata,
+         const std::function<bool(const Replica&)>& pred_fn);
+diff --git a/mooncake-store/include/vsegment/vsegment_manager.h b/mooncake-store/include/vsegment/vsegment_manager.h
+index e15bda8..8b814f0 100644
+--- a/mooncake-store/include/vsegment/vsegment_manager.h
++++ b/mooncake-store/include/vsegment/vsegment_manager.h
+@@ -4,6 +4,7 @@
+ #include <memory>
+ #include <future>
+ #include <mutex>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <unordered_map>
+@@ -232,6 +233,9 @@ class VSegmentManager {
+         std::string* detail = nullptr,
+         const std::vector<PendingReservation>& pending_reservations = {});
+     bool FindView(const std::string& vsegment_id, VSegmentView* view) const;
++    // Profile a live/known vsegment belongs to; nullopt when unknown.
++    std::optional<std::string> ProfileNameOf(
++        const std::string& vsegment_id) const;
+     ErrorCode ValidateFileWrite(const FileSegmentWriteRange& range) const;
+     VSegmentManagerStats Stats() const;
+     // 注入运行时坏端点排除集提供者（te_endpoint 与 segment_name 双形式）。
+diff --git a/mooncake-store/include/vsegment/vsegment_service.h b/mooncake-store/include/vsegment/vsegment_service.h
+index 7d15c3d..7835d51 100644
+--- a/mooncake-store/include/vsegment/vsegment_service.h
++++ b/mooncake-store/include/vsegment/vsegment_service.h
+@@ -104,6 +104,14 @@ class VSegmentService final {
+     ErrorCode ReleaseObject(const VSegmentDescriptor& replica,
+                             const std::string& object_id);
+ 
++    // Write-path / eviction queries. An empty profile_name resolves to the
++    // quota snapshot's default profile.
++    bool IsNoFProfile(const std::string& profile_name) const;
++    bool IsNoFVSegment(const std::string& partition_id,
++                       const std::string& vsegment_id);
++    bool IsLengthWithinProfileCapacity(const std::string& profile_name,
++                                       uint64_t length) const;
++
+     ErrorCode LoadView(const std::string& partition_id,
+                        const std::string& vsegment_id, VSegmentView* view,
+                        std::string* detail = nullptr);
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index 7d06b63..29c9c71 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <array>
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <cctype>
+ #include <chrono>
+@@ -1032,7 +1033,40 @@ MasterService::TryVSegmentPutStart(
+         partition_id, operation_ids, slice_length,
+         config.vsegment_profile_name);
+     pt_reserve.End(reservations ? 0 : -1);
+-    if (!reservations) return tl::make_unexpected(reservations.error());
++    if (!reservations) {
++        const auto error = reservations.error();
++        // A full vsegment needs the same background reclaim as a full memory
++        // pool. Exclude the permanent "object larger than one vsegment" error
++        // so a single oversized Put cannot trigger pointless eviction.
++        if ((error == ErrorCode::NO_AVAILABLE_HANDLE ||
++             error == ErrorCode::VSEGMENT_STATIC_QUOTA_INSUFFICIENT) &&
++            vsegment_service_->IsLengthWithinProfileCapacity(
++                config.vsegment_profile_name, slice_length)) {
++            if (vsegment_service_->IsNoFProfile(
++                    config.vsegment_profile_name)) {
++                if (!need_nof_eviction_.exchange(true,
++                                                 std::memory_order_relaxed)) {
++                    LOG(INFO) << "VSegment NoF full: partition="
++                              << partition_id << ", profile="
++                              << (config.vsegment_profile_name.empty()
++                                      ? "<default>"
++                                      : config.vsegment_profile_name)
++                              << ", error=" << toString(error)
++                              << ", scheduling NoF eviction";
++                }
++            } else if (!need_mem_eviction_.exchange(
++                           true, std::memory_order_relaxed)) {
++                LOG(INFO) << "VSegment memory full: partition=" << partition_id
++                          << ", profile="
++                          << (config.vsegment_profile_name.empty()
++                                  ? "<default>"
++                                  : config.vsegment_profile_name)
++                          << ", error=" << toString(error)
++                          << ", scheduling memory eviction";
++            }
++        }
++        return tl::make_unexpected(error);
++    }
+ 
+     const uint64_t quota_charge =
+         RequestedMemoryQuotaCharge(slice_length, config);
+@@ -5917,6 +5951,13 @@ void MasterService::ReleaseVSegmentReplicaState(
+         });
+ }
+ 
++bool MasterService::IsNoFVSegmentReplica(const Replica& replica) const {
++    if (!vsegment_service_ || !replica.is_vsegment_replica()) return false;
++    const auto& descriptor = replica.get_vsegment_descriptor();
++    return vsegment_service_->IsNoFVSegment(descriptor.partition_id,
++                                            descriptor.vsegment_id);
++}
++
+ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
+     ObjectMetadata& metadata,
+     const std::function<bool(const Replica&)>& pred_fn) {
+@@ -15026,9 +15067,9 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
+     long object_count = 0;
+     uint64_t total_freed_size = 0;
+ 
+-    auto is_evictable_nof_replica = [](const Replica& replica) {
+-        return replica.is_nof_replica() && replica.is_completed() &&
+-               replica.get_refcnt() == 0;
++    auto is_evictable_nof_media = [this](const Replica& replica) {
++        return (replica.is_nof_replica() || IsNoFVSegmentReplica(replica)) &&
++               replica.is_completed() && replica.get_refcnt() == 0;
+     };
+ 
+     size_t start_idx = randomIndex(metadata_shards_.size());
+@@ -15063,7 +15104,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
+ 
+                 // Probe: any NoF replicas eligible for eviction?
+                 const bool has_evictable_nof =
+-                    metadata.HasReplica(is_evictable_nof_replica);
++                    metadata.HasReplica(is_evictable_nof_media);
+                 if (!has_evictable_nof) {
+                     ++it;
+                     continue;
+@@ -15073,7 +15114,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
+                 // Skip the key on persist failure.
+                 if (enable_oplog_ && ordered_oplog_writer_) {
+                     auto remaining = BuildRemainingReplicaDescriptors(
+-                        metadata, is_evictable_nof_replica);
++                        metadata, is_evictable_nof_media);
+                     if (enable_oplog_) {
+                         auto reservation = ReserveBatchOpLogSlot();
+                         if (!reservation) {
+@@ -15088,7 +15129,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
+                         }
+                         std::vector<ReplicaID> removed_ids;
+                         metadata.VisitReplicas(
+-                            is_evictable_nof_replica,
++                            is_evictable_nof_media,
+                             [&removed_ids](Replica& replica) {
+                                 removed_ids.push_back(replica.id());
+                                 replica.mark_removed();
+@@ -15164,8 +15205,10 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
+                     }
+                 }
+ 
+-                const size_t erased =
+-                    metadata.EraseReplicas(is_evictable_nof_replica);
++                // Release the vsegment logical range before dropping the
++                // replica; plain NoF replicas are unaffected by this path.
++                const size_t erased = EraseReplicasWithCacheTotalAccounting(
++                    metadata, is_evictable_nof_media);
+                 if (erased == 0) {
+                     ++it;
+                     continue;
+@@ -15193,6 +15236,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
+ 
+     if (evicted_count > 0) {
+         need_nof_eviction_ = false;
++        if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
+         MasterMetricManager::instance().inc_eviction_success(evicted_count,
+                                                              total_freed_size);
+         MasterMetricManager::instance().inc_nof_eviction_success(
+@@ -15205,7 +15249,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
+         MasterMetricManager::instance().inc_nof_eviction_fail();
+     }
+ 
+-    VLOG(1) << "action=evict_nof_replicas"
++    VLOG(1) << "action=evict_nof_media"
+             << ", evicted_count=" << evicted_count
+             << ", total_freed_size=" << total_freed_size;
+ 
+diff --git a/mooncake-store/src/vsegment/vsegment_manager.cpp b/mooncake-store/src/vsegment/vsegment_manager.cpp
+index 84da1d5..df3e746 100644
+--- a/mooncake-store/src/vsegment/vsegment_manager.cpp
++++ b/mooncake-store/src/vsegment/vsegment_manager.cpp
+@@ -1231,6 +1231,14 @@ bool VSegmentManager::FindView(const std::string& vsegment_id,
+     return true;
+ }
+ 
++std::optional<std::string> VSegmentManager::ProfileNameOf(
++    const std::string& vsegment_id) const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    auto vsegment = vsegments_.find(vsegment_id);
++    if (vsegment == vsegments_.end()) return std::nullopt;
++    return vsegment->second.profile_name;
++}
++
+ void VSegmentManager::ComputePoolCapacity() {
+     quota_bytes_ = 0;
+     capacity_bytes_ = 0;
+diff --git a/mooncake-store/src/vsegment/vsegment_service.cpp b/mooncake-store/src/vsegment/vsegment_service.cpp
+index 80b5dc0..84dd500 100644
+--- a/mooncake-store/src/vsegment/vsegment_service.cpp
++++ b/mooncake-store/src/vsegment/vsegment_service.cpp
+@@ -151,6 +151,39 @@ std::shared_ptr<VSegmentManager> VSegmentService::FindPartition(
+     return found == partitions_.end() ? nullptr : found->second;
+ }
+ 
++bool VSegmentService::IsNoFProfile(const std::string& profile_name) const {
++    const auto& name =
++        profile_name.empty() ? quota_snapshot_.default_profile : profile_name;
++    for (const auto& profile : quota_snapshot_.profile_specs) {
++        if (profile.name == name) return profile.required_medium == "nof";
++    }
++    return false;
++}
++
++bool VSegmentService::IsNoFVSegment(const std::string& partition_id,
++                                    const std::string& vsegment_id) {
++    if (partition_id.empty() || vsegment_id.empty()) return false;
++    auto manager = FindPartition(partition_id);
++    if (!manager) return false;
++    auto profile_name = manager->ProfileNameOf(vsegment_id);
++    if (!profile_name.has_value()) return false;
++    return IsNoFProfile(*profile_name);
++}
++
++bool VSegmentService::IsLengthWithinProfileCapacity(
++    const std::string& profile_name, uint64_t length) const {
++    const auto& name =
++        profile_name.empty() ? quota_snapshot_.default_profile : profile_name;
++    for (const auto& profile : quota_snapshot_.profile_specs) {
++        if (profile.name != name) continue;
++        if (profile.member_count == 0 || profile.member_extent_size == 0)
++            return false;
++        return length > 0 &&
++               length <= profile.member_extent_size * profile.member_count;
++    }
++    return false;
++}
++
+ void VSegmentService::SetExcludedSegmentsProvider(
+     std::function<std::set<std::string>()> provider) {
+     std::vector<std::shared_ptr<VSegmentManager>> managers;
+diff --git a/mooncake-store/tests/vsegment_test.cpp b/mooncake-store/tests/vsegment_test.cpp
+index 36abbad..b4d127d 100644
+--- a/mooncake-store/tests/vsegment_test.cpp
++++ b/mooncake-store/tests/vsegment_test.cpp
+@@ -2295,6 +2295,27 @@ TEST(VSegmentServiceTest, PartitionIndexDeduplicatesProfiles) {
+     EXPECT_FALSE(service.HasPartitionQuota("missing"));
+ }
+ 
++TEST(VSegmentServiceTest, ResolvesNoFProfileAndVSegmentCapacity) {
++    PartitionPhysicalQuotaSnapshot quota;
++    quota.config_generation = 1;
++    quota.default_profile = "default";
++    auto nof = Profile();
++    nof.required_medium = "nof";
++    auto dram = Profile();
++    dram.name = "dram";
++    quota.profile_specs = {nof, dram};
++
++    VSegmentService service(quota);
++    EXPECT_TRUE(service.IsNoFProfile("default"));
++    EXPECT_TRUE(service.IsNoFProfile(""));
++    EXPECT_FALSE(service.IsNoFProfile("dram"));
++    EXPECT_FALSE(service.IsNoFProfile("missing"));
++    EXPECT_TRUE(service.IsLengthWithinProfileCapacity("default", 512));
++    EXPECT_FALSE(service.IsLengthWithinProfileCapacity("default", 513));
++    EXPECT_FALSE(service.IsLengthWithinProfileCapacity("missing", 1));
++    EXPECT_FALSE(service.IsNoFVSegment("missing", "vsegment"));
++}
++
+ TEST(VSegmentServiceTest, OwnsPartitionPutAndViewLifecycle) {
+     PartitionPhysicalQuotaSnapshot snapshot;
+     snapshot.config_generation = 1;
+@@ -2873,6 +2894,87 @@ TEST(VSegmentIntegrationTest, OrdinaryPutReturnsAndCommitsVSegmentReplica) {
+     EXPECT_TRUE(loaded->replicas.front().is_vsegment_replica());
+ }
+ 
++TEST(VSegmentIntegrationTest, NoFBatchEvictReleasesVSegmentLogicalRange) {
++    const auto& tenant = TenantId::Default();
++    std::vector<std::string> keys;
++    uint16_t slot = 0;
++    for (int i = 0; keys.size() < 4 && i < 200000; ++i) {
++        auto key = "nof-vseg-evict-" + std::to_string(i);
++        const auto candidate = cvm::KeySlot(tenant, key);
++        if (keys.empty()) slot = candidate;
++        if (candidate == slot) keys.push_back(std::move(key));
++    }
++    ASSERT_EQ(keys.size(), 4u);
++    std::string overflow;
++    for (int i = 0; overflow.empty() && i < 200000; ++i) {
++        auto key = "nof-vseg-evict-overflow-" + std::to_string(i);
++        if (cvm::KeySlot(tenant, key) == slot) overflow = std::move(key);
++    }
++    ASSERT_FALSE(overflow.empty());
++
++    const std::string partition_id = std::to_string(slot);
++    PartitionPhysicalQuotaSnapshot quota;
++    quota.config_generation = 1;
++    quota.default_profile = "default";
++    auto profile = Profile();
++    profile.required_medium = "nof";
++    profile.member_count = 1;
++    profile.member_extent_size = 256;
++    profile.stripe_size = 64;
++    quota.profile_specs = {profile};
++    quota.quotas = {{partition_id, "default", "nof", {{"segment-a", 0, 256}}}};
++    auto vsegments = std::make_shared<VSegmentService>(quota);
++    ASSERT_EQ(vsegments->AddPartition(partition_id, 1, Committer()),
++              ErrorCode::OK);
++
++    MasterServiceConfig config;
++    config.default_kv_lease_ttl = 50;
++    MasterService master(config);
++    master.SetVSegmentService(vsegments);
++    ReplicateConfig replicas;
++    replicas.replica_num = 1;
++    const UUID client = generate_uuid();
++
++    auto start = [&](const std::string& key) {
++        tl::expected<std::optional<PutStartResult>, ErrorCode> started;
++        for (int attempt = 0; attempt < 20; ++attempt) {
++            started =
++                master.TryVSegmentPutStart(client, key, tenant, 64, replicas);
++            if (started && started->has_value()) break;
++            if (!started && started.error() != ErrorCode::VSEGMENT_CREATING)
++                break;
++            std::this_thread::sleep_for(std::chrono::milliseconds(5));
++        }
++        return started;
++    };
++
++    for (const auto& key : keys) {
++        auto started = start(key);
++        ASSERT_TRUE(started.has_value());
++        ASSERT_TRUE(started->has_value());
++        ObjectMeta object{key, std::nullopt};
++        ASSERT_TRUE(master.PutEnd(client, object, tenant, ReplicaType::MEMORY,
++                                  (**started).operation_id));
++    }
++
++    // Four 64B objects fill the only 256B vsegment; there is no physical
++    // quota left to create another one. The exact error may be
++    // NO_AVAILABLE_HANDLE, VSEGMENT_STATIC_QUOTA_INSUFFICIENT, or a
++    // transient VSEGMENT_CREATING while the failed creation settles.
++    auto full = start(overflow);
++    ASSERT_FALSE(full.has_value());
++
++    std::this_thread::sleep_for(std::chrono::milliseconds(60));
++    master.RunNoFBatchEvictForTesting(/*evict_ratio_target=*/0.25,
++                                      /*evict_ratio_lowerbound=*/0.25);
++
++    // Eviction must release the vsegment logical range, not only the metadata
++    // replica; otherwise the retry below has no space again.
++    auto retry = start(overflow);
++    ASSERT_TRUE(retry.has_value());
++    EXPECT_TRUE(retry->has_value());
++}
++
+ TEST(VSegmentLayoutMasterTest, BatchAndSingleResponsesCarryResolvedLayouts) {
+     const std::string key = "layout-master-batch";
+     const auto& tenant = TenantId::Default();
+-- 
+2.54.0.windows.1
+

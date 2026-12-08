@@ -18588,6 +18588,17 @@ git fetch https://github.com/liangxu2000/Mooncake.git feat/nof-vsegment-eviction
 git checkout -b feat/nof-vsegment-eviction FETCH_HEAD
 ```
 
+**方式 C（代码仓不可达时：用 handover 仓内补丁）**
+
+```bash
+cd <handover>
+git pull
+# 必须有一个 7010f12 的 Mooncake 源码树（独立 worktree 优先）
+git -C <mooncake_src> apply --check <handover>/patches/nof215_nof_vsegment_eviction.patch
+git -C <mooncake_src> apply <handover>/patches/nof215_nof_vsegment_eviction.patch
+```
+
+- 补丁在 handover 仓：`patches/nof215_nof_vsegment_eviction.patch`。
 - 若现有源码树不是 `7010f12` 系：拉一个独立 worktree（`7010f12`），再 cherry-pick `0f157c9`；不要污染现有生产 build 树。
 - 如果 `git apply`/cherry-pick 冲突：停手回报，不强行改。
 
