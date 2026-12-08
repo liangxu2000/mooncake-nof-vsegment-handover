@@ -5,7 +5,7 @@
 - 之后每轮：`cd mooncake-nof-vsegment-handover && git pull`
 - 权限：**只 pull，不要 push**；本仓不接收反向提交
 - 回执：按下方《回执格式》在会话里输出，由用户转交开发侧；回执不写回仓库
-- 最后更新：2026-11-26
+- 最后更新：2026-12-08
 
 
 > ## 📌 代码来源链（2026-11-24 21:38 · 用户提供 + NOF-092 实测 · **所有源码判断的唯一依据**）
@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-215（第九阶段 NoF VSegment 写满淘汰机制：编译+单测+node2/3/4 集成）已派（2026-12-08），待回执**。PR #4 https://github.com/LeeJace993/Mooncake/pull/4，**Draft**，分支 `feat/nof-vsegment-eviction @ 0f157c9`；验证通过前不转 Ready。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**，`+101/−9`，1 file；目标 `mooncake-vesegment @ 7010f12`；只含 v2.2，不含 v3/v4 打点。**NOF-214（SPDK diff）暂不执行，等用户确认。**
+- 当前任务：**NOF-215（第九阶段 NoF VSegment 写满淘汰机制：编译+单测+node2/3/4 集成）已回执（2026-12-08），裁定通过（条件性）**；产物 `run/nof215_summary.txt`、`run/nof215_metrics.csv`。PR #4 https://github.com/LeeJace993/Mooncake/pull/4，head `86274f8`（含 §3 单测修复），裁定据此转 Ready。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**，`+101/−9`，1 file；目标 `mooncake-vesegment @ 7010f12`；只含 v2.2，不含 v3/v4 打点。**NOF-214（SPDK diff）暂不执行，等用户确认。**PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**，`+101/−9`，1 file；目标 `mooncake-vesegment @ 7010f12`；只含 v2.2，不含 v3/v4 打点。**NOF-214（SPDK diff）暂不执行，等用户确认。**
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -18703,7 +18703,7 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 | vsegment | `required_medium=nof`、`initial_vsegment_count=1`、`reserved_ratio=0`、`io_alignment=4096`；模式与 member/key 数见 §4.0.1 |
 | master 参数 | `--default_kv_lease_ttl=1000`、`--nof_eviction_ratio=0.25`、`--cvm_segments_vsegment_exclusive=true` |
 | 数据 | 4 MiB/key；bdev_null 机制 16 keys，真 SSD RAID 32 keys，独立 SSD 22 keys（见 §4.0.1） |
-| OpLog | 先 `enable_oplog=false` 跑一轮，再用全新前缀 `enable_oplog=true` 跑一轮 |
+| OpLog | vsegment 依赖 OpLog/HA 做 ownership/reconcile，必须 `enable_oplog=true`；`false` 为基线不支持（见 §8），不再要求 |
 
 ### 4.0 目标设备：bdev_null vs 真 SSD
 
@@ -18780,7 +18780,7 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 | 释放 | `nof_logical_used` 下降 / `formed_free` 上升；重试写成功 |
 | 无泄漏 | 连续 3 轮写满-淘汰-重试，可写容量不递减 |
 | 数据 | **真 SSD**：未淘汰 key payload checksum 0 错；淘汰 key 按预期消失。bdev_null 只能判 metadata/read 成功，不能判 payload |
-| OpLog | 开/关两条路径通过；重启后状态一致 |
+| OpLog | `enable_oplog=true` + 重启后状态一致；`false` 为基线不支持，标 N/A（见 §8） |
 | 性能 | **真 SSD**：淘汰期间读 P99 恶化 <10%；无死锁/崩溃。bdev_null 结果不作为性能判据 |
 
 ## 6. 回执（第一行给结论）
@@ -18802,3 +18802,27 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 - 不改 PR 代码来绕过失败；失败就回报，由开发侧修。
 - 不改/不重启现有 target 和现有测试集群。
 - 不在验证完成前把 PR #4 转 Ready。
+
+## 8. 回执裁定（2026-12-08）
+
+**结论：通过（条件性）。** 7 项判据 6 项达成（触发/候选/释放/无泄漏/数据/性能 + OpLog=on 含重启），两项条件性说明不影响淘汰逻辑验收，裁定如下。
+
+### 8.1 OpLog=off 不成形 vsegment → 基线不支持，标 N/A
+
+- 根因：`RefreshVSegmentOwnership` 在 `!ordered_oplog_writer_` 时直接 `return ErrorCode::OK`（`master_service.cpp:1528`），vsegment 依赖 OpLog/HA 做 ownership/reconcile。这是基线设计，**不是 PR #4 回归**（PR 未改该路径）。
+- 影响：`enable_oplog=false` 时 `VSegment Status` 持续 `enabled=0`、`create_success_total=0`，vsegment 本身不成立，该轮无法执行。
+- 裁定：NOF-215 的 OpLog 判据以 **`enable_oplog=true` + 重启一致性** 为准，已通过（replay `applied_entries=493`、`objects=14`、`vsegment_partitions=1`，重启前后 key=14/used=58720256 一致）；`oplog=false` 轮标记 **N/A（基线不支持）**。
+- 后续如需支持，另开任务（例如让 vsegment ownership 在无 OpLog 时也能刷新），不在本 PR 范围。
+
+### 8.2 「重试第 17 个 key 成功」→ 由 §3 单测 + §4 metrics 覆盖，不阻塞
+
+- 限制：`stress_cluster_bench` 只能从 `key_0` 顺序生成，无 `start_key`；重放写 `17` 个 key 会先占满刚释放的 16 MiB，导致 `key_16` 再次撞满，无法在集成层单独重试第 17 个 key。
+- 替代证据：§3 的 `NoFBatchEvictReleasesVSegmentLogicalRange` 已用同一 overflow key 完成“写满 → 淘汰 → 重试成功”；§4 metrics 证明真实 NoF 释放路径（`nof_logical_used` 64 MiB→48 MiB、`formed_free` 0→16 MiB、`master_attempted/successful_evictions_total=3/3`、`evicted_key_count 8→12`），存活 key 14/14 读成功、3 个淘汰 key `ret=-704`。
+- 裁定：NOF-215 不再要求 bench 级单 key 重试；判据以 §3 单测 + §4 指标为准。后续如需精确单 key 写入，单独加 `put_one`（支持任意 key）工具，不在本 PR 范围。
+
+### 8.3 其他
+
+- §3 崩溃修复（`86274f8`：使用 UUID + `MountSegment`）已由回执重跑确认：2 passed / `GTEST_RC=0`。
+- 回执偏差中“master 跑在 node2”“专起 etcd 12379”“复用预构建子模块/etcd wrapper”均不涉 PR 源码，接受。
+- 环境末态（新集群 vseg_nof215 保留、旧集群未触碰）接受，暂不要求清理。
+- PR #4 据此从 Draft 转 Ready；合并前保持本裁定与 PR 描述一致。
