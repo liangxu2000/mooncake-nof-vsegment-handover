@@ -18566,6 +18566,7 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 
 > **PR #4 当前 Draft；代码未编译、未运行。本单只做验证，不改代码；失败回报，开发侧修。**
 > PR：`LeeJace993/Mooncake#4`；分支 `feat/nof-vsegment-eviction @ 0f157c9`；目标基线 `mooncake-vesegment @ 7010f12`。
+> **2026-12-08 传输阻塞：node2/node3 SSH 被限流。不要继续 scp 24.5MB 子模块；优先 §1.1 的 handover 补丁（17KB）或 node4 内网中转。**
 
 ## 0. 一句话
 
@@ -18601,6 +18602,71 @@ git -C <mooncake_src> apply <handover>/patches/nof215_nof_vsegment_eviction.patc
 - 补丁在 handover 仓：`patches/nof215_nof_vsegment_eviction.patch`。
 - 若现有源码树不是 `7010f12` 系：拉一个独立 worktree（`7010f12`），再 cherry-pick `0f157c9`；不要污染现有生产 build 树。
 - 如果 `git apply`/cherry-pick 冲突：停手回报，不强行改。
+
+### 1.1 SSH/scp 被限流时的传输 fallback（2026-12-08 更新）
+
+> 现状：主树 78MB 已到 node2；传 24.5MB 子模块包时来源 IP 被限流，node2/node3 出现 `Permission denied (publickey)` / `Connection reset`。**停止连续 scp**，不要再敲打。
+
+**优先级 1：不传子模块，直接用 handover 补丁**
+
+本 PR 只改 7 个文件，补丁约 17KB；子模块没有改动。node2 上已有主树时：
+
+```bash
+cd <handover> && git pull
+git -C <mooncake_src> apply --check <handover>/patches/nof215_nof_vsegment_eviction.patch
+git -C <mooncake_src> apply <handover>/patches/nof215_nof_vsegment_eviction.patch
+```
+
+先确认 node2 主树里的子模块是否已存在且 commit 匹配（不匹配再考虑传输）：
+
+```bash
+git -C <mooncake_src> submodule status
+# 期望包含 58c382a8 / 43948ffb 对应的子模块
+```
+
+- 如果 node2 现有 Mooncake build 树已经有同版本子模块：**直接复用**，24.5MB 包不需要传。
+- 如果子模块缺失：走优先级 2，不要从被限流的来源 IP 继续直传。
+
+**优先级 2：node4 内网中转（node4 稍早仍通）**
+
+```bash
+# 1) 先把 24.5MB 包传到仍可达的 node4（不要传 node2/node3）
+scp <submodule_pkg> node4:/tmp/nof215_submodules.tar
+
+# 2) 再从 node4 内网转发到 node2/node3
+ssh node4 'scp /tmp/nof215_submodules.tar node2:/home/l00955908/nof215/'
+ssh node4 'scp /tmp/nof215_submodules.tar node3:/home/l00955908/nof215/'
+```
+
+或者 node4 起临时 HTTP：
+
+```bash
+ssh node4 'cd /tmp && python3 -m http.server 18080'
+# node2/node3 上：
+curl -fO http://<node4-internal-ip>:18080/nof215_submodules.tar
+```
+
+**优先级 3：退避探活，不要循环重试**
+
+- 停止 scp 10–15 分钟；之后只发一次 2KB 探针：
+  `scp -v <2KB_file> node2:/tmp/nof215_probe`
+- 记录失败类型：
+  - `Permission denied (publickey)`：可能是 fail2ban / PerSourcePenalties / sshd 限流，不是密钥本身坏了；
+  - `Connection reset` / `Invalid argument`：更像防火墙/限速，不是认证问题。
+- 仍失败就停手，把 `ssh -vvv` 最后 30 行和失败时间发回，不要连续敲。
+
+**目标机侧检查（需 sudo/运维；开发侧无 node2/node3 登录权限）**
+
+```bash
+sudo fail2ban-client status
+sudo fail2ban-client status sshd
+sudo fail2ban-client set sshd unbanip 119.8.242.121
+sudo journalctl -u sshd --since '30 min ago' | grep -E '119.8.242.121|Failed|refused'
+sudo iptables -L INPUT -n -v --line-numbers | grep -E '119.8.242.121|DROP|REJECT'
+sudo nft list ruleset | grep -B5 -A5 119.8.242.121
+```
+
+同时检查 `sshd_config` 的 `MaxStartups`、`PerSourceMaxStartups`、`PerSourcePenalties`（OpenSSH 9.8+）、`LoginGraceTime`。如果是 `PerSourcePenalties`/fail2ban，退避后会自行恢复；需要加白则由目标机管理员执行。
 
 ## 2. 编译（master + bench 必须同源；target 不动）
 
