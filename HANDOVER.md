@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**无 —— 第七阶段任务 1（客户端开销优化）已完成（2026-12-07）**。提交单位是**任务**，不是仓库：本轮任务只涉及 Mooncake，PR #2 就是全部提交。PR #2 https://github.com/LeeJace993/Mooncake/pull/2，**OPEN / MERGEABLE**，`+101/−9`，1 file；目标 `mooncake-vesegment @ 7010f12`；只含 v2.2，不含 v3/v4 打点。**SPDK 不属于本轮任务；NOF-214 暂不执行，等用户确认是否开启 SPDK 任务。**
+- 当前任务：**NOF-215（第九阶段 NoF VSegment 写满淘汰机制：编译+单测+node2/3/4 集成）已派（2026-12-08），待回执**。PR #4 https://github.com/LeeJace993/Mooncake/pull/4，**Draft**，分支 `feat/nof-vsegment-eviction @ 0f157c9`；验证通过前不转 Ready。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**，`+101/−9`，1 file；目标 `mooncake-vesegment @ 7010f12`；只含 v2.2，不含 v3/v4 打点。**NOF-214（SPDK diff）暂不执行，等用户确认。**
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -18559,3 +18559,125 @@ P1 --①1.8--> P2 --②139.9 [drain 121.0]--> P3 --③11.0--> P4 --④5.3--> P5(
 - **环境**：targetB 3686640 / 4457 / capsule=urma 未动；master 停止；未碰 targetA/vseg/etcd。
 - **裁定**：NOF-164 的 outside 2/2 表由本 4/4 表替代；NOF-165 报告并入 outside 章节；capsule 必须 urma 不变；正式 NOF-127 不变。
 - **报告**：`第四阶段_node234/NOF166_nof165_outside_2026-11-30.md`；CSV `run/nof166_outside_passes.csv`、`run/nof166_outside_stats.csv`。
+
+---
+
+# NOF-215（**第九阶段：NoF VSegment 写满淘汰机制 编译+单测+node2/3/4 集成** · 需改码/重编 · 2026-12-08 派）
+
+> **PR #4 当前 Draft；代码未编译、未运行。本单只做验证，不改代码；失败回报，开发侧修。**
+> PR：`LeeJace993/Mooncake#4`；分支 `feat/nof-vsegment-eviction @ 0f157c9`；目标基线 `mooncake-vesegment @ 7010f12`。
+
+## 0. 一句话
+
+验证 NoF vsegment 写满后，master 能触发 `NoFBatchEvict`、淘汰 NoF vsegment 对象并真正释放 vsegment 逻辑 range，重试写入成功；不碰现有集群和 60k 数据。
+
+## 1. 代码（只拉取，不改代码）
+
+**方式 A（推荐，PR ref 在目标仓，public）**
+
+```bash
+git fetch https://github.com/LeeJace993/Mooncake.git refs/pull/4/head:pr-4
+git checkout pr-4
+git rev-parse --short HEAD    # 必须是 0f157c9
+```
+
+**方式 B（fork 分支）**
+
+```bash
+git fetch https://github.com/liangxu2000/Mooncake.git feat/nof-vsegment-eviction
+git checkout -b feat/nof-vsegment-eviction FETCH_HEAD
+```
+
+- 若现有源码树不是 `7010f12` 系：拉一个独立 worktree（`7010f12`），再 cherry-pick `0f157c9`；不要污染现有生产 build 树。
+- 如果 `git apply`/cherry-pick 冲突：停手回报，不强行改。
+
+## 2. 编译（master + bench 必须同源；target 不动）
+
+```bash
+cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment_test -j
+```
+
+- 本 PR 改 master（`master_service.cpp`）和 vsegment 逻辑，**只重编 bench 不算**。
+- 记录 `mooncake_master`、`stress_cluster_bench` 的 md5、源码 HEAD。
+- 客户端重链必须遵循 HANDOVER 的构建硬规范：使用 `$D/build/spdk-e12b7cb-src/build/lib` 的 e12b7cb / wire v4 静态 SPDK 库，**禁止 `/usr/local/lib/libspdk_*.a`**（NOF-096）。
+
+## 3. 单测
+
+```bash
+<build_dir>/mooncake-store/tests/vsegment_test \
+  --gtest_filter='VSegmentServiceTest.ResolvesNoFProfileAndVSegmentCapacity:VSegmentIntegrationTest.NoFBatchEvictReleasesVSegmentLogicalRange'
+```
+
+- 两个都 PASS 才进入集成测试。
+- 失败：贴完整 gtest 输出 + 相关 master 日志；不要只给一行结论。
+
+## 4. 集成（隔离环境）
+
+**必须新建 cluster，不碰现有集群/etcd/数据：**
+
+| 项 | 值 |
+|---|---|
+| cluster_id | `vseg_nof215`（全新） |
+| master | 新端口（例如 50058 / 9008），避免与 50056/9006 冲突 |
+| etcd | 独立前缀 `/cvm/vseg_nof215/`、`/oplog/vseg_nof215/` |
+| NoF PSegment | 1 个（node3 或 node4），容量取最小可用，优先 **64 MiB** 或现场对齐后的最小值 |
+| vsegment | `required_medium=nof`、`member_count=1`、`member_extent_size=64MiB`、`stripe_size=4MiB`、`initial_vsegment_count=1`、`reserved_ratio=0`、`io_alignment=4096` |
+| master 参数 | `--default_kv_lease_ttl=1000`、`--nof_eviction_ratio=0.25`、`--cvm_segments_vsegment_exclusive=true` |
+| 数据 | 4 MiB × 16 keys（写满 64 MiB）；`--num_keys` 是每 segment，member_count=1 时 16 即 16 |
+| OpLog | 先 `enable_oplog=false` 跑一轮，再用全新前缀 `enable_oplog=true` 跑一轮 |
+
+### 4.1 写满
+
+1. 启动新 master，注册 1 个 NoF PSegment，确认 `VSegment Status: enabled=1, partitions_installed=1, vsegments=1`。
+2. 写 16 × 4 MiB keys；记录实际 extent/key 数。
+3. 写第 17 个 key，预期失败：writer 日志 `NO_AVAILABLE_HANDLE` 或 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`；master 日志出现 `VSegment NoF full ... scheduling NoF eviction`。
+4. 记录失败瞬间 `/metrics`：
+   - `mooncake_vsegment_nof_logical_used_bytes`
+   - `mooncake_vsegment_allocated_bytes`
+   - `mooncake_vsegment_formed_free_bytes`
+   - `mooncake_vsegment_nof_eviction_success_total` / `fail_total`（如存在）
+
+### 4.2 等淘汰 + 重试
+
+1. 等待 > lease TTL（1s）+ 一个淘汰周期。
+2. 确认 master 日志 `action=evict_nof_media` 且 `evicted_count > 0`；不应持续 `nof_eviction_fail`。
+3. 确认 `/metrics` 的 `nof_logical_used` 下降、`formed_free` 上升。
+4. 重试第 17 个 key，预期成功；未淘汰 key verify 0 错，淘汰 key 按预期消失。
+
+### 4.3 泄漏与 OpLog
+
+1. 连续 3 轮“写满 → 等淘汰 → 重试”，每轮可写容量不能递减；若递减，停手回报。
+2. OpLog 关/开各跑一轮；OpLog 开启时检查批量记录、master 重启后淘汰/未淘汰对象状态一致。
+3. 淘汰前后各跑一轮读（同一批未淘汰 key），记录 P50/P99；P99 恶化应 <10%。
+
+## 5. 判据
+
+| 项 | 通过条件 |
+|---|---|
+| 触发 | 写满后 master 出现 `VSegment NoF full ... scheduling NoF eviction` |
+| 候选 | `NoFBatchEvict` 实际选中 vsegment replica（`evicted_count>0`，不是持续 fail） |
+| 释放 | `nof_logical_used` 下降 / `formed_free` 上升；重试写成功 |
+| 无泄漏 | 连续 3 轮写满-淘汰-重试，可写容量不递减 |
+| 数据 | 未淘汰 key verify 0 错；淘汰 key 按预期消失 |
+| OpLog | 开/关两条路径通过；重启后状态一致 |
+| 性能 | 淘汰期间读 P99 恶化 <10%；无死锁/崩溃 |
+
+## 6. 回执（第一行给结论）
+
+`通过` / `不通过（原因）` / `编译失败（原因）` / `环境阻塞（原因）`。
+
+正文附：
+
+1. 代码来源（PR ref/commit）；
+2. master/bench md5、源码 HEAD；
+3. 编译命令与结果；
+4. 单测完整输出；
+5. 集成每轮原始数据与日志/`/metrics` 前后片段；
+6. 实际 extent/key 数、OpLog 开关、P99；
+7. 失败时的最小复现步骤。
+
+## 7. 边界
+
+- 不改 PR 代码来绕过失败；失败就回报，由开发侧修。
+- 不改/不重启现有 target 和现有测试集群。
+- 不在验证完成前把 PR #4 转 Ready。
