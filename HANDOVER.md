@@ -18699,11 +18699,34 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 | cluster_id | `vseg_nof215`（全新） |
 | master | 新端口（例如 50058 / 9008），避免与 50056/9006 冲突 |
 | etcd | 独立前缀 `/cvm/vseg_nof215/`、`/oplog/vseg_nof215/` |
-| NoF PSegment | 1 个（node3 或 node4），容量取最小可用，优先 **64 MiB** 或现场对齐后的最小值 |
+| NoF PSegment | 1 个（node3 或 node4），容量取最小可用，优先 **64 MiB** 或现场对齐后的最小值；设备选择见 §4.0 |
 | vsegment | `required_medium=nof`、`member_count=1`、`member_extent_size=64MiB`、`stripe_size=4MiB`、`initial_vsegment_count=1`、`reserved_ratio=0`、`io_alignment=4096` |
 | master 参数 | `--default_kv_lease_ttl=1000`、`--nof_eviction_ratio=0.25`、`--cvm_segments_vsegment_exclusive=true` |
 | 数据 | 4 MiB × 16 keys（写满 64 MiB）；`--num_keys` 是每 segment，member_count=1 时 16 即 16 |
 | OpLog | 先 `enable_oplog=false` 跑一轮，再用全新前缀 `enable_oplog=true` 跑一轮 |
+
+### 4.0 目标设备：bdev_null vs 真 SSD
+
+| 目的 | bdev_null | 真 SSD |
+|---|---|---|
+| 触发/候选/释放/重试/无泄漏/OpLog | ✅ 可以，快、可重复、无磨损 | ✅ 可以 |
+| 未淘汰 key 的 **payload 正确性** | ❌ 不能：写被丢弃，读不可信 | ✅ 必须用真 SSD |
+| 淘汰后新写入数据的正确性 | ❌ 不能 | ✅ 必须用真 SSD |
+| 真实 P99 / SSD 队列行为 | ❌ 不代表真实设备 | ✅ 必须用真 SSD |
+| 最终验收 | 只能作为前置机制筛查 | **至少一轮真 SSD** |
+
+建议顺序：
+
+1. **bdev_null 先跑一轮机制**：确认触发、`evicted_count>0`、`nof_logical_used` 下降、重试成功、3 轮无泄漏、OpLog 开/关；
+2. **真 SSD 再跑一轮最终验收**：同样的 64MiB 小配额，增加 payload checksum 校验和 P99；
+3. 如果时间只够一轮：**直接真 SSD**，因为 bdev_null 不能证明数据正确性，不能单独作为通过依据。
+
+真 SSD 隔离要求：
+
+- 使用独立 namespace，或在独立 LBA 段上 `nof_register` 64MiB 小 segment；
+- 记录设备名/namespace/LBA 范围/block size；
+- 不碰现有 target、生产 namespace 和 60k 数据；
+- 跑完 `nof_unregister` 并确认 segment 清理，避免残留。
 
 ### 4.1 写满
 
@@ -18737,9 +18760,9 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 | 候选 | `NoFBatchEvict` 实际选中 vsegment replica（`evicted_count>0`，不是持续 fail） |
 | 释放 | `nof_logical_used` 下降 / `formed_free` 上升；重试写成功 |
 | 无泄漏 | 连续 3 轮写满-淘汰-重试，可写容量不递减 |
-| 数据 | 未淘汰 key verify 0 错；淘汰 key 按预期消失 |
+| 数据 | **真 SSD**：未淘汰 key payload checksum 0 错；淘汰 key 按预期消失。bdev_null 只能判 metadata/read 成功，不能判 payload |
 | OpLog | 开/关两条路径通过；重启后状态一致 |
-| 性能 | 淘汰期间读 P99 恶化 <10%；无死锁/崩溃 |
+| 性能 | **真 SSD**：淘汰期间读 P99 恶化 <10%；无死锁/崩溃。bdev_null 结果不作为性能判据 |
 
 ## 6. 回执（第一行给结论）
 
