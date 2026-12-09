@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-216 已回执（2026-12-09），裁定通过**；V2 Draft PR #5（`LeeJace993/Mooncake#5`，head `2554d68`，base `mooncake-vesegment`）已建，**待 V1 PR #4 合并后转 Ready**。V1 PR #4（head `86274f8`）仍 Ready、待合并；NOF-215 回执裁定见 §8，NOF-216 裁定见 NOF-216 节末。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
+- 当前任务：**第九阶段 NoF VSegment 淘汰机制已收口（2026-12-09）**。淘汰机制统一为**单一 PR #5**（`LeeJace993/Mooncake#5`，head `2554d68`，base `mooncake-vesegment`，**Ready**）；原独立 V1 PR #4 已**关闭**（由 #5 取代，V1 验证记录保留在 #4）。NOF-215 裁定见 §8，NOF-216 裁定见 NOF-216 节末。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -18825,7 +18825,7 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 - §3 崩溃修复（`86274f8`：使用 UUID + `MountSegment`）已由回执重跑确认：2 passed / `GTEST_RC=0`。
 - 回执偏差中“master 跑在 node2”“专起 etcd 12379”“复用预构建子模块/etcd wrapper”均不涉 PR 源码，接受。
 - 环境末态（新集群 vseg_nof215 保留、旧集群未触碰）接受，暂不要求清理。
-- PR #4 据此从 Draft 转 Ready；合并前保持本裁定与 PR 描述一致。
+- PR #4 据此从 Draft 转 Ready；合并前保持本裁定与 PR 描述一致。（2026-12-09 更新：PR #4 已关闭，V1+V2 统一由 PR #5 提交；本裁定作为 V1 验证记录保留。）
 
 ---
 
@@ -18938,8 +18938,8 @@ echo GTEST_RC=$?
 4. **OpLog=off 基线不支持**：沿用 NOF-215 §8.1 裁定，N/A。
 5. **SPDK Null0 bdev**：payload checksum 与绝对性能不作判据；最终验收仍按用户既定口径走真 SSD（RAID 首轮、独立 SSD 第二遍）。
 
-### 后续
+### 后续（2026-12-09 收口）
 
-- V2 PR 已创建为 **Draft**，head `2554d68`，基于 `mooncake-vesegment`；因 V1 PR #4 尚未合并，V2 PR 当前包含 V1+V2，**应在 #4 合并后转 Ready**（届时 GitHub 只显示 V2 增量）。
-- V1 PR #4 保持 Ready，等待合并。
+- 淘汰机制统一为**单一 PR #5**（head `2554d68`，base `mooncake-vesegment`，**Ready**）；PR #5 包含 V1+V2 的 4 个 commit，可按 commit 增量审阅。
+- 原独立 V1 PR #4 已**关闭**，由 #5 取代；V1 的 NOF-215 验证记录保留在 #4 的历史中。
 - 真 SSD 轮（payload + P99）仍待硬件窗口，另行派单。
