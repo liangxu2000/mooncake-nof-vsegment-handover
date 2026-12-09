@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-219（V3 过度淘汰修复复验：32GiB 真 SSD RAID）已派（2026-12-09），待回执**。代码 V3 head `7afedac`（基于 V2 `2554d68`），补丁见 NOF-219 节；不改 AM 侧参数，重跑 8192×4MiB 场景，验证 burst 目标（约 8GiB）后停止、终态约 24GiB/6144key，而不是再次清到 193key。PR #5 仍 Ready；PR #2 仍 OPEN/MERGEABLE；**NOF-214 暂不执行**。
+- 当前任务：**NOF-220（V3 终态口径复核：静置单 burst + payload/P99/OpLog）已派（2026-12-09），待回执**。NOF-219 已确认 V3 核心修复有效：4 个 burst 均精确在 8GiB 停止、104 行（非 247）；终态近满是因为 bench 一次性写 8192 期间“边写边满边淘汰-重填”，不是过度淘汰。本单改为**停写后**再触发一次 burst，验证终态 ≈24GiB/6144key，并补 payload/P99/OpLog。代码不变（V3 `7afedac`）。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19194,6 +19194,67 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 第一行：`通过` / `不通过（原因）` / `编译失败（原因）` / `环境阻塞（原因）`。
 正文：md5、首/末 `evict_nof_media` 完整行、burst 字段、批次数、终态 used/keys、payload/P99/重启、偏差、环境末态。
+
+## 7. 边界
+
+- 不改代码；失败回报。
+- 不碰旧集群、生产 namespace、60k 数据。
+- 真 SSD 不可用就报环境阻塞，不得回退 bdev_null。
+
+---
+
+# NOF-220（**V3 终态口径复核：静置单 burst + payload/P99/OpLog** · 2026-12-09 派）
+
+> 只验证，不改代码。NOF-219 已确认 V3 burst 目标有效（每次 8GiB 精确停止，104 行非 247）；终态近满是“边写边满边淘汰-重填”的工作负载结果。本单改为**停写后**再触发一次 burst，验证终态约 24GiB，并补完 payload/P99/OpLog。
+
+## 0. 一句话
+
+在现有 `vseg_nof219`（8187 key / 31.98GiB）上停写，用一个最小客户端写新 key 直到一次 Put 失败（触发一次 burst），等待完成；验证 `used ≈ burst起始 - 8GiB ≈ 24GiB`、key≈6144，然后做 payload、P99、OpLog 重启。
+
+## 1. 代码/二进制
+
+- 不重编、不改代码；沿用 V3 `7afedac` 的二进制：
+  master `84c383fc…`、bench `073914f3…`、vsegment_test `2c3f1b67…`、nof_register `1c421933…`。
+- 如需重编：同一棵树，记录 md5。
+
+## 2. 环境
+
+- 保持当前 `vseg_nof219` master pid 1714030（50058/9008/8088/18088）和 2×16GiB 真 SSD RAID。
+- 不碰旧集群、ql 生产(50055)、plain_nof197；不 unregister。
+
+## 3. 静置单 burst（关键）
+
+1. 记录当前 `used`、`key_count`、`free`。
+2. 用**最小客户端/脚本**写**新的** 4MiB key（名字 >8191），逐个写，直到一次 `PutStart` 返回 `-104 / VSEGMENT_STATIC_QUOTA_INSUFFICIENT`（触发 full），**立即停写**。不要用 bench 的 8192 顺序写（它会重写已有 key，无法停写）。
+3. 等待 > lease TTL + 淘汰周期；抓 `evict_nof_media`：
+   - `used_bytes` ≈ burst 起始 used（约 32GiB）；
+   - `burst_target_bytes ≈ used×25%`（约 8GiB）；
+   - `burst_freed_bytes` 达到 target、`remaining_bytes=0`、`stop_cycle=0`；
+   - 之后不再出现 `evict_nof_media`（单 burst 停止）。
+4. 终态断言：`used ≈ burst起始used - 8GiB`（约 24GiB，±5%）；`key ≈ used/4MiB`（约 6144，±5%）；不是近满、不是 193key。
+
+## 4. Payload / P99 / OpLog
+
+1. 存活 key 全量读并校验 payload（0 错）；被淘汰 key 预期 `-704`。
+2. P99：burst 前后各一轮读（同一批存活 key，threads=1/batch=1，≥2000 次），报 Avg/P50/P90/P99；恶化 <10%。
+3. OpLog 重启：重启前后 key/used/capacity 一致；存活 key payload 仍 0 错；replay 正常。
+4. 可选：再做一轮“写满→停写→单 burst”确认无泄漏（容量不递减）。
+
+## 5. 判据
+
+| 项 | 通过条件 |
+|---|---|
+| burst | 单次触发、`burst_target≈8GiB`、达到即停 |
+| 终态 | used≈24GiB（±5%）、key≈6144（±5%） |
+| 数据 | 存活 key payload 0 错；淘汰 key -704 |
+| P99 | 恶化 <10% |
+| OpLog | 重启一致、payload 0 错 |
+| 边界 | 未改代码、未碰旧集群/生产 |
+
+## 6. 回执
+
+第一行：`通过` / `不通过（原因）` / `环境阻塞（原因）`。
+正文：burst 前后 used/key、首末 evict 行（含 burst 字段）、payload 方法与结果、P99、重启、偏差、环境末态。
 
 ## 7. 边界
 
