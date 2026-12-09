@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**第九阶段 NoF VSegment 淘汰机制已收口（2026-12-09）**。淘汰机制统一为**单一 PR #5**（`LeeJace993/Mooncake#5`，head `2554d68`，base `mooncake-vesegment`，**Ready**）；原独立 V1 PR #4 已**关闭**（由 #5 取代，V1 验证记录保留在 #4）。NOF-215 裁定见 §8，NOF-216 裁定见 NOF-216 节末。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
+- 当前任务：**NOF-217（第九阶段真 SSD 验收：RAID 盘组首轮 · payload + P99）已派（2026-12-09），待回执**。代码沿用 V2 head `2554d68`（PR #5，Ready），不改代码；按 §4.0.1 的 RAID 模式（2 PSegment / member_count=2 / 64MiB / stripe=2MiB / 32×4MiB / 第 33 个失败）。独立 SSD（22 PSegment）作为 RAID 通过后的可选第二遍。PR #2 仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -18943,3 +18943,106 @@ echo GTEST_RC=$?
 - 淘汰机制统一为**单一 PR #5**（head `2554d68`，base `mooncake-vesegment`，**Ready**）；PR #5 包含 V1+V2 的 4 个 commit，可按 commit 增量审阅。
 - 原独立 V1 PR #4 已**关闭**，由 #5 取代；V1 的 NOF-215 验证记录保留在 #4 的历史中。
 - 真 SSD 轮（payload + P99）仍待硬件窗口，另行派单。
+
+---
+
+# NOF-217（**第九阶段真 SSD 验收：RAID 盘组首轮 · payload + P99** · 需真 SSD / 重搭 target · 2026-12-09 派）
+
+> 本单只做验证，不改代码；失败回报，开发侧修。bdev_null 只做过机制筛查，本单是**真 SSD 最终验收**。
+
+## 0. 一句话
+
+在 **2 个真 SSD PSegment（RAID 盘组模式，member_count=2）** 上，用 V2 代码（`2554d68`）跑“写满 → 淘汰 → 重试 → 3 轮 → 重启”，验证 **payload 正确性**、**P99 不恶化**、无泄漏、OpLog 一致。
+
+## 1. 代码
+
+- 代码内容 = V2 head `2554d68`（PR #5）；沿用 NOF-216 的树和二进制，**不需要重新 apply 补丁**。
+- NOF-216 二进制 md5（应一致）：master `4354d73c…`、bench `d047bdfc…`、vsegment_test `1774c0ea…`、nof_register `8a8a95fe…`。
+- 若因环境重编：同一棵树，记录新的 md5；不改代码。
+
+## 2. 硬件预检（必须先做，失败即停）
+
+按 §4.0.1 的 **RAID 盘组（首轮真 SSD 主选）**：
+
+| 项 | 值 |
+|---|---|
+| PSegment | 2 个（1/target），每个 64MiB |
+| vsegment | `member_count=2`、`member_extent_size=64MiB`、`stripe_size=2MiB`、1 vsegment、`reserved_ratio=0`、`io_alignment=4096` |
+| 逻辑容量 | 128MiB |
+| 写满 | 32 × 4MiB；第 33 个失败 |
+| 设备 | **真 SSD**，独立 namespace 或独立 LBA 段 |
+
+预检内容（回执必须记录）：
+
+1. `lsblk` / `nvme list` / SPDK 设备列表：确认是真实 SSD（型号、namespace、block size、容量）。
+2. 选定的 LBA 范围 / namespace；确认与旧集群、生产 namespace、60k 数据、现有 target 不重叠。
+3. `nof_register` 的最小尺寸/对齐；若 64MiB 不可用，按现场最小值注册，并按 `逻辑容量 / 4MiB` 重算 key 数；回执写实际值。
+4. 若没有可用真 SSD、无法隔离 namespace/LBA、或容量/对齐不满足：**停手报“环境阻塞”**，附设备与 LBA 证据；**不得回退 bdev_null**。
+
+## 3. 集群
+
+- 新建 cluster_id `vseg_nof217`；独立 etcd 前缀；master 在 node2（沿用 50058/9008/8088/18088，或新端口避开旧集群）。
+- 2 个 target，各 1 个 64MiB 真 SSD NoF PSegment；记录 target 节点/endpoint/设备/LBA。
+- master 参数同 NOF-215：`--default_kv_lease_ttl=1000`、`--nof_eviction_ratio=0.25`、`--cvm_segments_vsegment_exclusive=true`；`enable_oplog=true`（基线要求）。
+- 可停掉 NOF-216 的自建 master 以复用端口（其 etcd 前缀保留不删）；**不得碰旧集群**（node4 master 817852/target 817599 等）。
+
+## 4. 流程与断言
+
+### 4.1 写满
+
+1. 确认 `VSegment Status: enabled=1, partitions_installed=1, vsegments=1`，逻辑容量 = 128MiB（或实际值）。
+2. 写 32 个 4MiB key；记录实际 extent/key 数、member_count、stripe。
+3. 第 33 个失败：-104 / `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`；master 日志 `VSegment NoF full ... scheduling NoF eviction`。
+4. 记录 `/metrics`：`nof_logical_used`、`formed_free`、eviction success/fail。
+
+### 4.2 淘汰 + 重试
+
+1. 等 `default_kv_lease_ttl` + 淘汰周期；确认 `action=evict_nof_media`，`evicted_count>0`，七个 V2 字段齐全。
+2. `nof_logical_used` 下降 / `formed_free` 上升。
+3. 重试写入；因 bench 无 `start_key`，单 key 重试仍由单测覆盖（NOF-215 §8.2），集成只验证“释放后可继续写”。
+4. 3 轮“写满 → 淘汰 → 重试”：`logical_capacity` 恒定、`vsegments=1`，无递减。
+
+### 4.3 Payload 正确性（本单核心）
+
+1. 写 key 时使用确定性 pattern（例如 key 派生填充），记录每个 key 的预期校验和。
+2. 淘汰后读回所有存活 key：**逐字节或哈希比对，0 错**；淘汰 key 预期 `-704`，不算 payload 失败。
+3. 重启后再读一遍存活 key，payload 仍 0 错。
+4. 若 bench 自带 verify/checksum，优先用 bench；否则用只读校验脚本；回执写方法与结果。
+
+### 4.4 P99
+
+1. 淘汰前后各跑一轮读（同一批存活 key；固定线程/batch，建议 threads=1/batch=1，至少 2000 次读；记录 warmup）。
+2. 按《测试结果聚合方法》报 Avg/P50/P90/P99；P99 恶化 <10%。
+3. 说明小工作集限制（32 key 可能缓存友好）；如噪声大，增加轮次并报 spread。
+
+### 4.5 OpLog + 重启
+
+- 重启前后 key 数、used、logical_capacity 一致；replay `applied_entries/objects/vsegment_partitions` 合理；存活 key payload 校验通过。
+
+### 4.6 清理
+
+- 跑完 `nof_unregister`，确认 PSegment 清理；记录设备/LBA 末态；不整盘擦除。
+
+## 5. 判据
+
+| 项 | 通过条件 |
+|---|---|
+| 设备 | 真 SSD，隔离 namespace/LBA，有记录 |
+| 触发 | 写满后 master 出现 `VSegment NoF full ... scheduling NoF eviction` |
+| 候选/释放 | `evicted_count>0`；used 下降/free 上升；重试可继续写 |
+| 无泄漏 | 3 轮容量恒定 |
+| 数据 | 存活 key payload 0 错；淘汰 key 按预期消失；重启后仍 0 错 |
+| OpLog | on + 重启一致 |
+| 性能 | 淘汰前后读 P99 恶化 <10%；无死锁/崩溃 |
+
+## 6. 回执
+
+第一行：`通过` / `不通过（原因）` / `编译失败（原因）` / `环境阻塞（原因）`。
+正文：代码来源/md5、设备与 LBA、实际 extent/key、payload 校验方法与结果、每轮 metrics/日志、P99 原始+聚合、偏差、环境末态。
+
+## 7. 边界
+
+- 不改代码；失败回报。
+- 不碰旧集群、生产 namespace、60k 数据、NOF-216 集群。
+- 真 SSD 不可用就报环境阻塞，**不得用 bdev_null 代替最终验收**。
+- 独立 SSD（22 PSegment / `member_count=22`）作为 RAID 通过后的可选第二遍，不在本单强制。
