@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-217（第九阶段真 SSD 验收：RAID 盘组首轮 · payload + P99 · 32GiB 数据量）已派（2026-12-09），待回执**。代码沿用 V2 head `2554d68`（PR #5，Ready），不改代码；按 RAID 模式（2 PSegment / member_count=2 / 每个 16GiB / stripe=2MiB / 8192×4MiB / 第 8193 个失败）。独立 SSD（22 PSegment）作为 RAID 通过后的可选第二遍。PR #2 仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
+- 当前任务：**NOF-218（NOF-217 过度淘汰：只读取证）已派（2026-12-09），待回执**。NOF-217 判**不通过**（§4.2 淘汰量/停止条件：32GiB 被清到 772MB/193key）；测试 agent 已停手、环境保持。先只读取证确认根因，再实施 V3 修复并重跑 NOF-217 场景。PR #5 仍 Ready；PR #2 仍 OPEN/MERGEABLE；**NOF-214 暂不执行**。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -18949,6 +18949,8 @@ echo GTEST_RC=$?
 # NOF-217（**第九阶段真 SSD 验收：RAID 盘组首轮 · payload + P99** · 需真 SSD / 重搭 target · 2026-12-09 派）
 
 > 本单只做验证，不改代码；失败回报，开发侧修。bdev_null 只做过机制筛查，本单是**真 SSD 最终验收**。
+>
+> **2026-12-09 中途停手**：§4.2 出现过度淘汰（32GiB → 772MB/193key），已按纪律停止，转 **NOF-218 只读取证**；V3 修复前不要重跑本任务书。
 
 ## 0. 一句话
 
@@ -19047,3 +19049,92 @@ echo GTEST_RC=$?
 - 不碰旧集群、生产 namespace、60k 数据、NOF-216 集群。
 - 真 SSD 不可用就报环境阻塞，**不得用 bdev_null 代替最终验收**。
 - 独立 SSD（22 PSegment / `member_count=22`）作为 RAID 通过后的可选第二遍，不在本单强制。
+
+---
+
+# NOF-218（**NOF-217 过度淘汰：只读取证** · 只读 / 不改参 / 不重跑 · 2026-12-09 派）
+
+> NOF-217 §4.2 出现过度淘汰（32GiB → 772MB/193key）。本单只做只读取证，确认根因；**不改代码、不改参数、不重启、不重跑**。环境保持 NOF-217 末态。
+
+## 0. 一句话
+
+在现环境抓 6 类证据：背压计数、淘汰行分布、触发日志、metrics 口径、剩余 key 状态、时间线，判断 247 轮是 OpLog 背压保留信号，还是高水位/重校验导致。
+
+## 1. 输入
+
+- 集群 `vseg_nof217`：node2 master pid 1698534（50058/9008/8088/18088），vsegment 32GiB，现 193 key / 772MB。
+- 日志：`/tmp/nof217_master.log`。
+- 不重启、不改参、不删 etcd、不 `nof_unregister`。
+
+## 2. 取证项（逐条贴原始输出）
+
+### 2.1 计数
+
+```bash
+grep -c 'scheduling NoF eviction' /tmp/nof217_master.log
+grep -c 'stopping eviction cycle' /tmp/nof217_master.log
+grep -c 'NoFBatchEvict: OpLog reservation failed' /tmp/nof217_master.log
+grep -c 'NoFBatchEvict: OpLog persist failed' /tmp/nof217_master.log
+grep -c 'evict_nof_media' /tmp/nof217_master.log
+```
+
+### 2.2 淘汰行分布
+
+```bash
+grep 'evict_nof_media' /tmp/nof217_master.log | head -5
+grep 'evict_nof_media' /tmp/nof217_master.log | tail -5
+grep 'evict_nof_media' /tmp/nof217_master.log | grep -o 'evicted_count=[0-9]*' | sort | uniq -c | sort -nr | head -10
+```
+
+重点看：前几轮 `target_num/evicted_count` 是否接近 1024 窗口的 25%（≈256），后几轮是否固定在一个较小值（如 64/65，疑似 OpLog reservation 限制）。
+
+### 2.3 背压行
+
+```bash
+grep 'NoFBatchEvict: OpLog reservation failed' /tmp/nof217_master.log | head -3
+grep 'NoFBatchEvict: OpLog reservation failed' /tmp/nof217_master.log | tail -3
+```
+
+### 2.4 触发时间线
+
+```bash
+grep -n 'scheduling NoF eviction' /tmp/nof217_master.log
+grep -n 'evict_nof_media' /tmp/nof217_master.log | head -1
+grep -n 'evict_nof_media' /tmp/nof217_master.log | tail -1
+```
+
+贴 2 条 `scheduling` 前后各 20 行；说明淘汰是在 52s 写入过程中开始，还是写完后开始。
+
+### 2.5 metrics 快照
+
+现在、间隔 5s 各抓一次：
+
+```bash
+curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|vsegment.*(allocated|used|free)|master_key_count|eviction'
+```
+
+重点：
+
+- `nof_allocated_size` / `nof_total_capacity` / `nof_used_ratio` 是 ~0 还是 ~1（判断高水位路径是否参与）；
+- vsegment `allocated/used/free` 与 `master_key_count` 是否 2.4%/193；
+- `nof_eviction_success/fail`、`evicted_key_count` 的当前值。
+
+### 2.6 剩余 key 状态
+
+用现有 bench/客户端读 3–5 个 key（含 `key_0`、`key_100`、`key_8000`、一个失败 key）；记录：
+
+- 读成功（真存活，payload 可读）；
+- `-704` / OBJECT_NOT_FOUND（元数据已删）；
+- REMOVED / PROCESSING（in-flight）。
+
+本单只判状态，不做全量 payload 校验。
+
+## 3. 输出
+
+- `/tmp/nof218_evidence.txt`：以上原始输出 + 一句话结论（背压主导 / 高水位主导 / 重校验跳过主导 / 无法判断）。
+- 回执首行：`取证完成` 或 `阻塞（原因）`；附文件路径与关键计数。
+
+## 4. 边界
+
+- 只读；不改代码/参数/集群；不重跑 NOF-217。
+- 不碰旧集群、ql 生产、plain_nof197。
