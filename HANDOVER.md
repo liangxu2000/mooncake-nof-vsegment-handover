@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-216（第九阶段 V2：NoF VSegment 淘汰选法对齐内存 BatchEvict 语义）已派（2026-12-09），待回执**；代码分支 `feat/nof-vsegment-eviction-v2 @ ce9c5fb`（基于 V1 `86274f8`），补丁见文末 §NOF-216；验证通过前不建 PR。V1 PR #4（`LeeJace993/Mooncake#4`，head `86274f8`）已 Ready、待合并；NOF-215 回执裁定见 §8。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
+- 当前任务：**NOF-216（第九阶段 V2：NoF VSegment 淘汰选法对齐内存 BatchEvict 语义）已派（2026-12-09），待回执**；代码分支 `feat/nof-vsegment-eviction-v2 @ 2554d68`（基于 V1 `86274f8`），补丁见文末 §NOF-216；验证通过前不建 PR。V1 PR #4（`LeeJace993/Mooncake#4`，head `86274f8`）已 Ready、待合并；NOF-215 回执裁定见 §8。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -18839,13 +18839,13 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 
 ## 1. 代码（只拉取，不改代码）
 
-- 分支：`feat/nof-vsegment-eviction-v2 @ ce9c5fb`，基于 V1 `86274f8`（父 `0f157c9`，基线 `7010f12`）。
+- 分支：`feat/nof-vsegment-eviction-v2 @ 2554d68`，基于 V1 `86274f8`（父 `0f157c9`，基线 `7010f12`）。
 - 方式 A（fork 分支）：
 
 ```bash
 git fetch https://github.com/liangxu2000/Mooncake.git feat/nof-vsegment-eviction-v2
 git checkout -b feat/nof-vsegment-eviction-v2 FETCH_HEAD
-git rev-parse --short HEAD    # 必须是 ce9c5fb
+git rev-parse --short HEAD    # 必须是 2554d68
 ```
 
 - 方式 B（handover 补丁，推荐，复用 nof215 树）：

@@ -53,7 +53,7 @@ index 7d15c3d..7835d51 100644
                         const std::string& vsegment_id, VSegmentView* view,
                         std::string* detail = nullptr);
 diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
-index 7d06b63..572c634 100644
+index 7d06b63..9ff4762 100644
 --- a/mooncake-store/src/master_service.cpp
 +++ b/mooncake-store/src/master_service.cpp
 @@ -2,6 +2,7 @@
@@ -134,7 +134,7 @@ index 7d06b63..572c634 100644
  size_t MasterService::EraseReplicasWithCacheTotalAccounting(
      ObjectMetadata& metadata,
      const std::function<bool(const Replica&)>& pred_fn) {
-@@ -15021,193 +15069,268 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
+@@ -15021,193 +15069,269 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
          evict_ratio_lowerbound = evict_ratio_target;
      }
  
@@ -512,6 +512,7 @@ index 7d06b63..572c634 100644
 +        // next cycle retries instead of waiting for another failed Put.
 +        need_nof_eviction_ = true;
 +        if (evicted_count > 0) {
++            if (vsegment_service_) vsegment_service_->RefreshMetrics(true);
 +            MasterMetricManager::instance().inc_eviction_success(
 +                evicted_count, total_freed_size);
 +            MasterMetricManager::instance().inc_nof_eviction_success(
