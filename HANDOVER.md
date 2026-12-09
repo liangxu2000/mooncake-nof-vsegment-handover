@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-220（V3 终态口径复核：静置单 burst + payload/P99/OpLog）已派（2026-12-09），待回执**。NOF-219 已确认 V3 核心修复有效：4 个 burst 均精确在 8GiB 停止、104 行（非 247）；终态近满是因为 bench 一次性写 8192 期间“边写边满边淘汰-重填”，不是过度淘汰。本单改为**停写后**再触发一次 burst，验证终态 ≈24GiB/6144key，并补 payload/P99/OpLog。代码不变（V3 `7afedac`）。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-221（vsegment 多成员重启恢复缺陷诊断）已派（2026-12-09），待回执**。NOF-220 的 §3/§4.1/§4.2 通过（单 burst 8GiB、终态 24.04GiB/6154、payload 0 错、P99 -1.2%）；§4.3 重启失败（cap=0、enabled=0、-1013 SLOT_MIGRATING），**单列为恢复缺陷**，先诊断是基线多成员问题还是淘汰相关；NOF-219 现场保持，不清 etcd。V3 代码 `7afedac` 不因此判失败；PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19261,3 +19261,48 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 - 不改代码；失败回报。
 - 不碰旧集群、生产 namespace、60k 数据。
 - 真 SSD 不可用就报环境阻塞，不得回退 bdev_null。
+
+---
+
+# NOF-221（**vsegment 多成员重启恢复缺陷诊断** · 只读 + 新集群对照 · 2026-12-09 派）
+
+> NOF-220 §4.3：member_count=2 / 32GiB 重启后 cap=0、enabled=0、create_success=0、对象读 -1013。§3/§4.1/§4.2 已通过，V3 淘汰策略不因此判失败。本单只诊断 §4.3，判断是**基线多成员恢复问题**还是与淘汰相关；不改代码、不清 `vseg_nof219` 的 etcd。
+
+## 0. 一句话
+
+保住 `vseg_nof219` 现场做只读取证；另建新集群（member_count=2、无淘汰）做重启对照，判断该恢复缺陷是否与淘汰无关。
+
+## 1. 现场只读（vseg_nof219）
+
+1. 重启日志（`/tmp/nof220_master_restart*.log`）抓：
+   - `grep -nE 'auto-plan|reconcile|create_success|formed_capacity|SLOT_MIGRATING|vsegment_partitions|segments=|VSegment.*(create|claim|recover)'` 的前 200 行；
+   - `enabled=1` 出现次数（应为 0）；
+   - `VSEGMENT_SERVICE_NOT_READY` / `kInProgress` / `init` 相关行。
+2. etcd 只读 dump（不要删除）：
+   - quota 快照：`/cvm/vseg_nof219/...`（config_generation、default_profile、profile_specs、quotas 的 member segment_id/length/medium）；
+   - mount/ownership 记录（segment_id/name/endpoint）与重启后 `nof_register` 的 segment_id 是否一致。
+3. master 侧：`/metrics` 的 `create_success_total/formed_capacity/segment` 列表；`vsegment_partitions=1` 的 replay 详情；`SLOT_MIGRATING` 的 slot 数/状态。
+4. 结论：quota 快照的 member segment_id 与重启后实际注册的 segment_id 是否匹配；不匹配是“段 ID 变了”还是“段未恢复”。
+
+## 2. 新集群对照（不改代码）
+
+新建 `vseg_nof221`（独立 etcd 前缀、独立端口；可停 NOF-220 的 master 复用端口）：
+
+- 用同样 2 个 target、`member_count=2`、**小容量**（如每 member 1GiB、stripe 2MiB，逻辑 2GiB）以缩短时间；不碰 `vseg_nof219`/旧集群/生产。
+- 写少量 key（如 64×4MiB，不写满、不触发淘汰），确认 `enabled=1`、cap/used 正常。
+- 重启 master（不重新注册段，按正常恢复路径），确认：
+  - cap/enabled/create_success/keys/读是否正常；
+  - 若失败（cap=0/enabled=0/-1013），**基线多成员恢复缺陷成立**（与淘汰无关）。
+- 若上述通过：在同一/新集群写满并触发一次 burst（小容量，25%），停写、等 burst 完成，再重启；确认是否只有“淘汰后重启”才失败。
+- 记录两次对照的配置、segment_id、etcd 快照、重启日志。
+
+## 3. 输出
+
+- `/tmp/nof221_evidence.txt`：现场只读证据 + 对照组结果 + 一句话结论（基线多成员 / 淘汰相关 / 无法判断）。
+- 回执首行：`取证完成` 或 `阻塞（原因）`；附关键日志/etcd 片段。
+
+## 4. 边界
+
+- `vseg_nof219` 只读；不清 etcd、不 unregister、不改参/代码。
+- 对照用新集群/新前缀；不碰旧集群、ql 生产、plain_nof197。
+- 若需清 `vseg_nof219` 的 quota 前缀，先回报，由开发侧/用户授权后再做。
