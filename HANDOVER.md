@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-216（第九阶段 V2：NoF VSegment 淘汰选法对齐内存 BatchEvict 语义）已派（2026-12-09），待回执**；代码分支 `feat/nof-vsegment-eviction-v2 @ 2554d68`（基于 V1 `86274f8`），补丁见文末 §NOF-216；验证通过前不建 PR。V1 PR #4（`LeeJace993/Mooncake#4`，head `86274f8`）已 Ready、待合并；NOF-215 回执裁定见 §8。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
+- 当前任务：**NOF-216 已回执（2026-12-09），裁定通过**；V2 Draft PR #5（`LeeJace993/Mooncake#5`，head `2554d68`，base `mooncake-vesegment`）已建，**待 V1 PR #4 合并后转 Ready**。V1 PR #4（head `86274f8`）仍 Ready、待合并；NOF-215 回执裁定见 §8，NOF-216 裁定见 NOF-216 节末。PR #2（第七阶段客户端开销）仍 **OPEN / MERGEABLE**；**NOF-214（SPDK diff）暂不执行，等用户确认。**
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -18917,3 +18917,29 @@ echo GTEST_RC=$?
 - 不改 V2 代码来绕过失败；失败回报。
 - 不碰旧集群、生产 namespace、60k 数据。
 - 验证通过前不建 PR；V2 PR 由开发侧在回执裁定后创建。
+
+---
+
+## NOF-216 回执裁定（2026-12-09）
+
+**结论：通过。** 5/5 单测 PASS；V1 的触发/候选/释放/无泄漏/数据/OpLog/P99 全部不回归；V2 七个观测字段齐全、数值自洽；边界合规（未改 V2 代码、未碰旧集群）。
+
+### 数据核对
+
+- `evictable_base=16 = candidates=16`：16 个对象全部是 NoF vsegment，没有 DRAM/非 NoF 对象混入；`target_num=4 = ceil(16×25%)`，`lower_num=2 = ceil(16×12.5%)`，`evicted_count=4`，均自洽。
+- `total_freed_size=16MiB`（4 key × 4MiB）与 `used` 净降 4MiB 不矛盾：17-key 写入轮里 4 个被淘汰 key 中有 2 个被同轮重写复活，另新增 `key_16`，最终 15 key × 4MiB = 60MiB；`key_0/key_1` 保持失败，符合 bench 顺序重放限制。
+- 重启前后 `cap=67108864 / used=62914560 / keys=15` 一致，replay `applied_entries=246`、`objects=15`，说明淘汰后的状态可恢复。
+
+### 偏差（接受）
+
+1. **七字段在 VLOG(1)**：诊断信息按需 `--v=1` 打开即可；不提升为 INFO，避免写满时每 10ms 一条日志刷屏。若生产需要常驻观测，另开任务做“每 N 轮聚合一条 INFO 或指标”，不在 V2 改。
+2. **新建命名空间 `vseg_nof216`、停掉上一单的 `vseg_nof215` master**：不影响旧集群；旧 etcd 前缀数据保留未删，接受。
+3. **bench 无 `start_key`**：单 key 重试仍由 §3 单测 + 指标覆盖，沿用 NOF-215 §8.2 裁定。
+4. **OpLog=off 基线不支持**：沿用 NOF-215 §8.1 裁定，N/A。
+5. **SPDK Null0 bdev**：payload checksum 与绝对性能不作判据；最终验收仍按用户既定口径走真 SSD（RAID 首轮、独立 SSD 第二遍）。
+
+### 后续
+
+- V2 PR 已创建为 **Draft**，head `2554d68`，基于 `mooncake-vesegment`；因 V1 PR #4 尚未合并，V2 PR 当前包含 V1+V2，**应在 #4 合并后转 Ready**（届时 GitHub 只显示 V2 增量）。
+- V1 PR #4 保持 Ready，等待合并。
+- 真 SSD 轮（payload + P99）仍待硬件窗口，另行派单。
