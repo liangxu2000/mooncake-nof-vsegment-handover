@@ -18837,6 +18837,8 @@ cmake --build <build_dir> --target mooncake_master stress_cluster_bench vsegment
 
 验证 NoF vsegment 淘汰从 V1 的“随机 shard + map 顺序、按元数据总数算比例”改为 V2 的“可淘汰基数、窗口内 lease 最旧优先、两阶段 soft-pin、OpLog 背压、medium 单轮缓存”，且 V1 的触发/释放/无泄漏/OpLog/P99 结论全部保持。
 
+> 注意：`allow_evict_soft_pinned_objects` 默认 **true**（与内存 `BatchEvict` 一致），V2 第二轮会淘汰 soft-pinned 对象，这是有意的行为变更；单测同时覆盖 true/false。现有 NOF-215 bench 未启用 soft-pin，集成数据预期不变。
+
 ## 1. 代码（只拉取，不改代码）
 
 - 分支：`feat/nof-vsegment-eviction-v2 @ 2554d68`，基于 V1 `86274f8`（父 `0f157c9`，基线 `7010f12`）。
