@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-218（NOF-217 过度淘汰：只读取证）已派（2026-12-09），待回执**。NOF-217 判**不通过**（§4.2 淘汰量/停止条件：32GiB 被清到 772MB/193key）；测试 agent 已停手、环境保持。先只读取证确认根因，再实施 V3 修复并重跑 NOF-217 场景。PR #5 仍 Ready；PR #2 仍 OPEN/MERGEABLE；**NOF-214 暂不执行**。
+- 当前任务：**NOF-219（V3 过度淘汰修复复验：32GiB 真 SSD RAID）已派（2026-12-09），待回执**。代码 V3 head `7afedac`（基于 V2 `2554d68`），补丁见 NOF-219 节；不改 AM 侧参数，重跑 8192×4MiB 场景，验证 burst 目标（约 8GiB）后停止、终态约 24GiB/6144key，而不是再次清到 193key。PR #5 仍 Ready；PR #2 仍 OPEN/MERGEABLE；**NOF-214 暂不执行**。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19138,3 +19138,65 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 - 只读；不改代码/参数/集群；不重跑 NOF-217。
 - 不碰旧集群、ql 生产、plain_nof197。
+
+---
+
+# NOF-219（**V3 过度淘汰修复复验 · 32GiB 真 SSD RAID** · 2026-12-09 派）
+
+> 只验证，不改代码；失败回报。NOF-217 因 OpLog 背压过度淘汰判不通过；V3 修复后复验同一场景。
+
+## 0. 一句话
+
+用 V3（全局 burst 目标 + 背压持久化 + 字节预算）重跑 32GiB 真 SSD RAID：预期 burst 目标约 8GiB，达到后停止，终态约 24GiB / 6144 key，而不是再次清到 193 key。
+
+## 1. 代码
+
+- V3 head `7afedac`，基于 V2 `2554d68`。
+- 树在 V2 头时：应用 `patches/nof219_nof_vsegment_evict_v3.patch`（14,418 B）；或从干净 `7010f12` 应用 `patches/nof219_nof_vsegment_evict_v3_full.patch`（54,963 B）。
+- 重编 `mooncake_master stress_cluster_bench vsegment_test nof_register`；记录 md5；源码树 CRLF 用 `patch -p1 --binary`。
+
+## 2. 环境
+
+- 复用 NOF-217 的 2×16GiB 真 SSD PSegment（RAID0，node3/node4 各 11×7T SSD），新建 cluster `vseg_nof219`。
+- 可停 NOF-217 的自建 master 以复用端口；不碰旧集群、ql 生产、plain_nof197。
+- vsegment：`member_count=2`、每 member 16GiB、`stripe_size=2MiB`、逻辑 32GiB、`reserved_ratio=0`、`io_alignment=4096`。
+- master：`--default_kv_lease_ttl=1000`、`--nof_eviction_ratio=0.25`、`--oplog_batch_max_entries=64`、`enable_oplog=true`。
+
+## 3. 单测
+
+- 5/5 PASS（V1 两个回归 + V2 三个），`GTEST_RC=0`。
+
+## 4. 集成断言
+
+1. 写 8192×4MiB；第 8193 个失败；master 出现 `VSegment NoF full ... scheduling NoF eviction`。
+2. 第一条 `evict_nof_media` 应含新字段：
+   - `used_bytes≈32GiB`（或实际 burst 起始 used）；
+   - `burst_target_bytes≈used×25%`（全满约 8GiB）；
+   - `burst_lower_bytes≈used×12.5%`（约 4GiB）；
+   - `burst_freed_bytes` 从 0 开始，`remaining_bytes≈burst_target`。
+3. 之后每批约 64/65 条（`oplog_batch_max_entries=64`），`burst_freed_bytes` 累加、`remaining_bytes` 递减；约 32 批后 `burst_freed_bytes>=burst_target_bytes`、`remaining_bytes=0`，不再出现 `evict_nof_media`（**不得 247 批**）。
+4. 终态：`used ≈ burst起始used - burst_target`（允许 ±5%），key 数约 6144；**不得再次清到 193key/2.4%**。
+5. payload：存活 key 0 错；淘汰 key 预期 `-704`；重启后 payload 仍 0 错。
+6. 3 轮“写满→淘汰→重试”无泄漏；OpLog 重启一致；读 P99 恶化 <10%。
+
+## 5. 判据
+
+| 项 | 通过条件 |
+|---|---|
+| 编译 | BUILD_RC=0 |
+| 单测 | 5/5 PASS |
+| burst 目标 | `burst_target≈used×25%`；达到后停止 |
+| 终态 | used 在目标附近（±5%），不是接近 0 |
+| 批次数 | 约 32 批（64/65 条），不是 247 |
+| 数据/OpLog/P99 | payload 0 错；重启一致；P99 <10% |
+
+## 6. 回执
+
+第一行：`通过` / `不通过（原因）` / `编译失败（原因）` / `环境阻塞（原因）`。
+正文：md5、首/末 `evict_nof_media` 完整行、burst 字段、批次数、终态 used/keys、payload/P99/重启、偏差、环境末态。
+
+## 7. 边界
+
+- 不改代码；失败回报。
+- 不碰旧集群、生产 namespace、60k 数据。
+- 真 SSD 不可用就报环境阻塞，不得回退 bdev_null。
