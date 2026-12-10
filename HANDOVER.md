@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-224（vsegment 重启 owner 恢复修复 v2：expected ownership）已派（2026-12-10），待回执**。NOF-223 的 `2b9b69e` 未生效：`owns_slot` 用了 `OwnsSlot()`，而它读 `ready_owned_`；灾后 `ready_owned_[0]=false`，且 `ready` 依赖 reconcile 成功，形成循环依赖。修复 `1b1bae9` 改用 `CheckSlotServiceability(slot) != SLOT_NOT_OWNED`（`expected_owned_` 由 `UpdateExpectedSlots` 在 reconcile 前已置 true），claim owner 后正常进入 `ReconcilePartitionRoute`。本单在 nof219 现场复验。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-225（隔离 etcd 临时调大 + v2 恢复验证 + 43046 batch 取证）已派（2026-12-10），待回执**。NOF-224 暴露新根因：重启后首个 durable batch 3,203,316 B > etcd 默认 2MiB，`TxnCompareAndPut` 持续 `ResourceExhausted`，durable 卡在 `sequence_id=43046`，导致 `enabled=0/read -1013`；v2 owner 修复未被真正验证。本单在隔离 etcd 12379 临时加 `--max-request-bytes=8MiB` 打通 durable，验证 v2，并解码 43046 batch 供代码侧分片/紧凑化（NOF-226）。**调大 etcd 仅测试偏差，不作为生产修复。** PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19433,3 +19433,39 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 - 只验证；不改代码/参数；失败回报。
 - 不删 etcd、不 unregister、不碰旧集群/生产。
+
+---
+
+# NOF-225（**隔离 etcd 临时调大 + v2 恢复验证 + 43046 batch 取证** · 2026-12-10 派）
+
+> 新根因：重启后首个 durable batch 3,203,316 B > etcd 默认 2MiB，`TxnCompareAndPut` 持续 `ResourceExhausted`，durable 卡在 seq 43046，`enabled=0` / 读 `-1013`。本单只在隔离测试 etcd 上临时调大 `--max-request-bytes`，打通 durable，验证 v2 owner 修复；同时解码 43046 batch 供代码侧分片/紧凑化。**调大 etcd 仅测试偏差，不作为生产修复。**
+
+## 1. 环境
+
+- 只动隔离 etcd `127.0.0.1:12379`（服务 `vseg_nof219`/`nof221`）；不碰 ql 生产/plain_nof197。
+- 当前 v2 master pid 1939702；先停 master，再改 etcd，再起 master；etcd 数据目录保留。
+
+## 2. 步骤
+
+1. 停 v2 master（停止 `ResourceExhausted` 刷屏；保留 `/tmp/nof224_master.log`）。
+2. 备份 etcd 启动命令；加 `--max-request-bytes=8388608`（若客户端也有 2MiB 限制，一并调大并记录），重启 etcd，确认健康。
+3. 起 v2 master（同 cluster_id/端口/参数）；观测 durable 是否越过 43046、`enabled=1`、`create_success≥1`、`owned_by_me=1`、`All owned slots ready=1`。
+4. 采样 ≤60s；6144 key 全量读、payload 0 错；P99；二次重启（仍用调大后的 etcd）确认 cap/key/payload 一致。
+5. **取证 43046 batch**：从 etcd 读 `/oplog/vseg_nof219/.../batches/00000000000000043046`，统计 encoded 大小、entry 数、entry 类型分布、是否单条 `vsegment_create`/full state、对象引用数量；供 NOF-226 代码修复。
+6. 若调大后仍失败：抓 writer 错误/客户端 max recv/etcd 日志；停手回报。
+
+## 3. 判据
+
+| 项 | 通过条件 |
+|---|---|
+| durable | 越过 43046，writer 不再 `ETCD_OPERATION_ERROR` |
+| 池 | cap=32GiB、enabled=1、create_success≥1 |
+| 归属 | owned_by_me=1、All owned slots ready≥1 |
+| 数据 | 6144 key 可读、payload 0 错、淘汰 key -704 |
+| 二次重启 | cap/key/payload 一致 |
+| 取证 | 43046 batch 大小/entry 数/类型/是否单条大状态 |
+
+## 4. 偏差/边界
+
+- 调大 etcd 是测试环境偏差，回执需标注；不作为生产方案。
+- 不改代码/参数（除 etcd 上限）；不删 etcd、不 unregister、不碰生产/旧集群。
