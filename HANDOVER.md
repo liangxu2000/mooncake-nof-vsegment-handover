@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-233（-104 回滚路径 oplog 一致性：28 key 重启丢失复现 + 只读定位）已派（2026-12-10），待回执**。NOF-232 已结单为“payload 损坏未复现”：32GiB 池超写 2×、触发 5 次 full/159 行 evict，重启前后所有存活 key 逐字节正确（15/15 样本 + 全量 0 失配）；淘汰/重写/range 复用路径本身不损坏 payload。318 最可能来自 NOF-220 的**失败恢复**（pre-owner-fix + etcd 2MiB），当前 owner fix + 8MiB 不复现；NOF-226 修 3.2MB 记录后彻底消除。本次新发现独立缺陷：28 个 key 无 PUT_END、重启丢失（0.34%），全部紧邻 -104 配额失败点，转 NOF-233 定位。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-234（PutEnd OpLog 入队失败一致性修复验证）已派（2026-12-10），待回执**。NOF-233 根因锁定：`master_service.cpp:9260` PutEnd 的 `AppendOpLogVisibleBeforeDurable` 返回 -1401 时只打 WARNING、仍返回 ok；对象留在内存/SSD 可见但无 PUT_END，重启 replay 后丢失（8/8 幻影；NOF-232 的 28 丢失同源）。修复 `ea1334a`：入队失败时把目标 replica 回退为 PROCESSING、保持对象在 processing 集合、**返回错误**；`PublishKvStored`/`EraseFromProcessing` 移到入队成功之后。补丁 `patches/nof234_putend_oplog_consistency.patch`（4,685 B）。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19708,6 +19708,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 # NOF-233（**-104 回滚路径 oplog 一致性：28 key 重启丢失复现 + 只读定位** · 2026-12-10 派）
 
+> **2026-12-10 结果**：稳定复现 8 个幻影 key（可见但无 PUT_END），重启后 8/8 丢失（6270→6262，lost == phantom）。根因：`master_service.cpp:9260` PutEnd 的 OpLog 入队失败（err=-1401）只打 WARNING，仍返回 `status=ok`；对象留在内存/SSD 可见但 durable 无 PUT_END。NOF-232 的 28 丢失同源；NOF-231 无淘汰 → 0 次失败/0 丢失。修复见 NOF-234。
+
 > NOF-232 新发现：8184→8156，28 个 key 无 PUT_END、REMOVE#=0、无同 offset 竞争者，全部落在 -104 配额失败索引的 +1..+16 窗口；重启前 `get_all_keys` 可见、重启后消失。推测 -104 回滚未撤销“已入内存但未落 PUT_END”的幻影对象。本单复现 + 只读定位，不改代码。
 
 ## 1. 环境
@@ -19737,5 +19739,38 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 - `/tmp/nof233_phantom_keys.txt`：幻影 key 清单、失败窗口、日志、一句话结论。
 
 ## 6. 边界
+
+- 新集群；不改代码/参数；etcd 8MiB；不碰旧集群/生产。
+
+---
+
+# NOF-234（**PutEnd OpLog 入队失败一致性修复验证** · 2026-12-10 派）
+
+> NOF-233 根因：PutEnd 的 OpLog 入队失败（-1401）被忽略，仍返回 `status=ok`；对象可见但无 PUT_END，重启丢失。修复 `ea1334a`：失败时把目标 replica 回退为 PROCESSING、保持对象在 processing 集合、**返回错误**；`PublishKvStored`/`EraseFromProcessing` 移到入队成功之后。
+
+## 1. 代码
+
+- 在 owner-fix 树（`1b1bae9`）上应用 `patches/nof234_putend_oplog_consistency.patch`（4,685 B）；或从 V3 `7afedac` 用 full（6,626 B）。
+- 重编 4 目标；记录 md5；CRLF 用 `patch -p1 --binary`。
+
+## 2. NOF-233 场景验证
+
+- 新集群 2×16GiB @ base=0；先 fill 8192（32GiB，无淘汰）；再写 128 个 `_vs` 新 key 触发 -104（与 NOF-233 同法）。
+- 断言：
+  - 出现 `PutEnd: OpLog queue failed` 的 key，RPC 返回**错误**，不再 `status=ok`；
+  - 这些 key 不再以“成功”可见（processing/不可读），或 bench 明确计为 failed；
+  - 重启后：没有“成功 key”丢失；lost == 明确失败数（若 bench 不重试），或重试后存活；
+  - 正常 8192 fill：PutEnd 全成功，重启 0 丢失。
+
+## 3. 超写场景
+
+- 再跑 NOF-232 式超写（`--num_keys=8192`，5 full/159 evict 量级），重启前后 payload 0 错、无 28 丢失。
+
+## 4. 输出
+
+- `/tmp/nof234_putend.txt`：失败 key、返回码、可见性、重启前后 key 数/差集、结论。
+- 回执首行：`通过` / `不通过（原因）` / `环境阻塞（原因）`。
+
+## 5. 边界
 
 - 新集群；不改代码/参数；etcd 8MiB；不碰旧集群/生产。
