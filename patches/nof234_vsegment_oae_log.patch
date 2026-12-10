@@ -1,0 +1,12 @@
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index 91ac516..16d282f 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -1194,6 +1194,7 @@ MasterService::TryVSegmentPutStart(
+             return tl::make_unexpected(
+                 ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+         }
++        LOG(INFO) << "key=" << key << ", info=object_already_exists";
+         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+     }
+     pt_metadata.End(0);
