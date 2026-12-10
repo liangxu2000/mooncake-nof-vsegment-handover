@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-228（低区 payload 损坏：logical<2GiB / 每成员 1GiB 只读探针 + 目标侧取证 + 代码审查入口）已派（2026-12-10），待回执**。NOF-227 已把失效边界精确到 `logical_offset < 2GiB`（= 每成员物理 <1GiB，ROUND_ROBIN 512×2MiB）：低区存活 key **100% 失配**（318/318），高区 5824 个零失配；元数据链路（reserve/PUT_END/operation_vsegments/checksum）完全自洽；重启前 0 失配。判定为**区域型物理覆盖/重绑**，非映射错位、非淘汰。已授权只读读探针与目标侧取证；NOF-228 先分类“全零/header/别的 key/旧数据”。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-229（低区写穿实验 + 目标 namespace 配置只读检查）已派（2026-12-10），待回执**。NOF-228 已排除全零/固定 header/本 run 任一已知 seed：低区 10 个样本均为**非零高熵、逐 key 唯一、无公共前缀**；高区对照精确匹配；target 20h 未重启、无 reset/format。原始物理 hexdump 未授权（有扰动风险）。下一步用**受控写穿**区分“低区写入未落盘/被丢弃”与“读映射错误”，并只读检查 target namespace 是否对前 1GiB 有保留/元数据区。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19512,6 +19512,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 # NOF-228（**低区 payload 损坏：logical<2GiB / 每成员 1GiB · 只读探针 + 目标侧取证 + 代码审查入口** · 2026-12-10 派）
 
+> **2026-12-10 结果**：低区 10 个样本均为非零高熵、逐 key 唯一、无公共前缀；`match_seed=NONE`（0..8192 无命中）；高区 `key_5186` 精确自匹配；target 两节点 20h 未重启、日志无 reset/format。排除全零/固定 header/本 run 已知 key；原始物理 hexdump 未执行（有扰动风险）。下一步：受控写穿 + namespace 配置检查（NOF-229）。
+
 > NOF-227：低区存活 key 100% 失配，高区 0；元数据自洽；重启前 0。判定区域型物理覆盖/重绑，非映射错位、非淘汰。本单只读分类实际字节 + 目标侧取证；**已授权编译只读探针（不改仓库源码）**。不改代码/参数/etcd，不重启、不 unregister。
 
 ## 1. 读探针（已授权）
@@ -19546,3 +19548,35 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 ## 6. 边界
 
 - 只读；不改代码/参数/etcd；不重启、不 unregister；目标侧仅只读；不碰生产/旧集群。
+
+---
+
+# NOF-229（**低区写穿实验 + 目标 namespace 配置只读检查** · 2026-12-10 派）
+
+> NOF-228：低区实际字节为非零高熵、逐 key 唯一、非任何已知 seed/全零/固定 header；高区对照正确；target 20h 未重启。原始物理 hexdump 不授权（扰动风险）。用**受控写穿**区分“低区写入未落盘/被丢弃”与“读映射错误”。
+
+## 1. 受控写穿（测试环境，允许重启）
+
+- 用独立只读/写工具（不改仓库源码）向一个**低区 key**写入已知 4MiB 模式（复用失配的 `key_0`，或新 key 并确认其 `logical_offset<2GiB`）。
+- 同进程立刻读回：记录是否匹配。
+- 重启 master（etcd 仍 8MiB、同前缀/参数），重注册两段，用新客户端读回：记录是否匹配。
+- 判定：
+  - 写前读匹配、重启后不匹配 → 低区写入未 durable/被丢弃（写路径或 target 保留区）；
+  - 两次都匹配 → 之前的低区数据是旧数据/原 key 写入未真正发生，查原写入路径；
+  - 两次都不匹配 → 低区读/写映射错误。
+- 记录 probe key、offset、写入模式、两次读结果；尽量恢复/删除 probe key。
+
+## 2. 目标 namespace 配置（只读）
+
+- `nvmf_get_subsystems` / `bdev_get_bdevs`：namespace base/size、URMA_RAID0 bdev、是否有保留/元数据区；target 日志。
+- 不做原始物理读；不写 target。
+
+## 3. 输出
+
+- `/tmp/nof229_write_probe.txt`：probe 信息、写前/重启后匹配、target 配置、一句话结论（未落盘/映射错/旧数据）。
+- 回执首行：`定位完成` / `阻塞（原因）`。
+
+## 4. 边界
+
+- 仅测试环境；不改仓库代码/参数；允许为 probe 重启 master；不做原始物理 dump；不碰生产/旧集群。
+- 若写穿会覆盖唯一现场，先回报再决定。
