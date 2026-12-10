@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-223（vsegment 重启 route owner 恢复修复验证）已派（2026-12-10），待回执**。NOF-222 已证明不是租约（255s 不翻转）、不是淘汰：根因是 oplog 的 `vsegment_create` payload 不含 `owner_submaster_id`，重启后 `route.owner_submaster_id` 为空；numeric-slot 分支在 `owner != master_id_` 时直接 `foreign++` 返回，永远走不到 `ReconcilePartitionRoute` 回写 owner，vsegment 不激活（cap=0/-1013）。修复 `2b9b69e`：该 slot 由本 master 拥有（`OwnsSlot`/acquiring）且 owner 为空时，先置 `route.owner_submaster_id = master_id_` 再判 foreign。本单用保留的 nof219 etcd 直接复验。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-224（vsegment 重启 owner 恢复修复 v2：expected ownership）已派（2026-12-10），待回执**。NOF-223 的 `2b9b69e` 未生效：`owns_slot` 用了 `OwnsSlot()`，而它读 `ready_owned_`；灾后 `ready_owned_[0]=false`，且 `ready` 依赖 reconcile 成功，形成循环依赖。修复 `1b1bae9` 改用 `CheckSlotServiceability(slot) != SLOT_NOT_OWNED`（`expected_owned_` 由 `UpdateExpectedSlots` 在 reconcile 前已置 true），claim owner 后正常进入 `ReconcilePartitionRoute`。本单在 nof219 现场复验。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19391,3 +19391,45 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 - 只验证修复，不改代码；失败回报。
 - 不删 etcd、不 unregister、不碰旧集群/生产。
 - 真 SSD 不可用就报环境阻塞，不得回退 bdev_null。
+
+---
+
+# NOF-224（**vsegment 重启 owner 恢复修复 v2：expected ownership** · 2026-12-10 派）
+
+> NOF-223 的 `2b9b69e` 未生效：`owns_slot` 用了 `OwnsSlot()`，它读 `ready_owned_`；灾后 `ready_owned_[0]=false`，而 `ready` 又依赖 reconcile 成功 → 循环依赖。v2 `1b1bae9` 改用 `CheckSlotServiceability(slot) != SLOT_NOT_OWNED`（`expected_owned_` 在 reconcile 前已由 `UpdateExpectedSlots` 置 true）。
+
+## 1. 代码
+
+- v2 head `1b1bae9`，基于 NOF-223 的 `2b9b69e`。
+- 在现有树（V3+2b9b69e）上应用增量 `patches/nof224_vsegment_expected_owner_fix.patch`（1,293 B）；或从 V3 `7afedac` 用 full（2,150 B）。
+- 重编 4 目标；记录 md5；CRLF 用 `patch -p1 --binary`。
+
+## 2. 环境
+
+- 保留 `vseg_nof219` etcd；停当前修复版 master；起 v2 master，同前缀/端口/参数。
+- 不再反复重注册（会产生新 segment id）；如 cap 仍 0，只注册一次两段，等 20s。
+- 不删 etcd、不 unregister、不碰旧集群/生产。
+
+## 3. 验证
+
+1. 起 master 后每 5s 采样 ≤60s：`cap/enabled/create_success/reconcile(owned/foreign)/All owned slots ready/读`。
+2. 通过条件：
+   - `owned_by_me=1`；
+   - `cap=34359738368`、`enabled=1`、`create_success≥1`；
+   - `All owned slots ready ≥1`（`ready_owned_[0]=true`）；
+   - 6144 key 可读、payload 0 错、淘汰 key -704。
+3. 通过后：P99 一轮；再用 v2 重启一次，确认 cap/key/payload 一致。
+
+## 4. 若仍不通过（只读诊断）
+
+抓：`route.owner_submaster_id`、`expected_owned_[0]`、`ready_owned_[0]`、`CheckSlotServiceability(0)` 的返回值、`reconcile` 输入/输出、`UpdateExpectedSlots`/`All owned slots ready` 行；不要改代码。
+
+## 5. 回执
+
+第一行：`通过` / `不通过（原因）` / `环境阻塞（原因）`。
+正文：md5、采样序列、reconcile 翻转行、cap/key/读、payload/P99、二次重启、偏差、环境末态。
+
+## 6. 边界
+
+- 只验证；不改代码/参数；失败回报。
+- 不删 etcd、不 unregister、不碰旧集群/生产。
