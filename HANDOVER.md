@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-232（淘汰重写路径复现：32GiB 写满→淘汰→重启前后低区探针 + 2MiB stripe 比对）已裁定 A，继续执行**。NOF-231 已排除早期写入/布局竞态。NOF-232 首轮用 `--num_keys=4096` 只把 32GiB 恰好填满（8192 key），不溢出、不触发 full；按历史 NOF-217/219 口径改用 `--num_keys=8192`（2 段 → 16384 次/64GiB，超写 2×）触发淘汰，再跑重启前低区探针（含 2MiB stripe 比对）与重启后复查。当前 8192-key 满场景作为起点，允许被超写覆盖。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-233（-104 回滚路径 oplog 一致性：28 key 重启丢失复现 + 只读定位）已派（2026-12-10），待回执**。NOF-232 已结单为“payload 损坏未复现”：32GiB 池超写 2×、触发 5 次 full/159 行 evict，重启前后所有存活 key 逐字节正确（15/15 样本 + 全量 0 失配）；淘汰/重写/range 复用路径本身不损坏 payload。318 最可能来自 NOF-220 的**失败恢复**（pre-owner-fix + etcd 2MiB），当前 owner fix + 8MiB 不复现；NOF-226 修 3.2MB 记录后彻底消除。本次新发现独立缺陷：28 个 key 无 PUT_END、重启丢失（0.34%），全部紧邻 -104 配额失败点，转 NOF-233 定位。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19659,6 +19659,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 # NOF-232（**淘汰重写路径复现：32GiB 写满→淘汰→重启前后低区探针 + 2MiB stripe 对比** · 2026-12-10 派）
 
+> **2026-12-10 结果**：超写 2×（16384 次/64GiB）触发 5 次 full/159 行 evict，重启前后所有存活 key 逐字节正确（15/15 样本 + 全量 0 失配），**payload 损坏未复现**；淘汰/重写/range 复用路径本身不损坏 payload。318 最可能来自 NOF-220 的失败恢复（pre-owner-fix + etcd 2MiB），当前 owner fix + 8MiB 不复现，NOF-226 修 3.2MB 记录后彻底消除。新发现独立缺陷：28 key 无 PUT_END、重启丢失（0.34%），紧邻 -104，转 NOF-233。
+
 > **2026-12-10 阻塞裁定：选 A。** `--num_keys=4096`（2 段 → 8192 key/32GiB）只把池子恰好填满，不溢出、不会出现 Put 失败，故不触发 `nof_full`/淘汰。按历史 NOF-217/219 口径改用 `--num_keys=8192`（2 段 → 16384 次/64GiB，超写 2×）触发 V3 淘汰；当前 8192-key 满场景作为起点，允许被超写覆盖。随后执行 §3 重启前低区探针（含 2MiB stripe 比对）与 §4 重启后复查。verify 用 `--strict_segment_placement=false`。
 
 > NOF-231 已排除早期写入/布局竞态：无淘汰 8192 key 重启后 0 失配。现在用 **2×16GiB/32GiB 写满触发淘汰**复现原场景，并在**重启前**用探针读低区存活 key，区分“淘汰/重写时已坏”与“重启恢复时坏”。
@@ -19701,3 +19703,39 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 ## 7. 边界
 
 - 停 nof231（基线日志保留）；新前缀/端口；不改代码/参数；etcd 8MiB；不 unregister 旧集群。
+
+---
+
+# NOF-233（**-104 回滚路径 oplog 一致性：28 key 重启丢失复现 + 只读定位** · 2026-12-10 派）
+
+> NOF-232 新发现：8184→8156，28 个 key 无 PUT_END、REMOVE#=0、无同 offset 竞争者，全部落在 -104 配额失败索引的 +1..+16 窗口；重启前 `get_all_keys` 可见、重启后消失。推测 -104 回滚未撤销“已入内存但未落 PUT_END”的幻影对象。本单复现 + 只读定位，不改代码。
+
+## 1. 环境
+
+- 停 `vseg_nof232`；新建 `vseg_nof233`（2×16GiB @ base=0，逻辑 32GiB；新前缀/端口）；etcd 8MiB。
+- 不碰旧集群/生产；不 unregister。
+
+## 2. 复现
+
+1. 先写满 8192 key（`--num_keys=4096`，恰好 32GiB，不溢出）。
+2. 用最小写工具写**新 key**（新名字，逐笔/小批）直到出现 `-104 / VSEGMENT_STATIC_QUOTA_INSUFFICIENT`；继续写 ~32 笔覆盖失败窗口。
+3. 每笔记录 key/ret/索引；重启前 `get_all_keys`；解 oplog `PUT_END` 集合；差集 = 幻影 key。
+4. 重启 master、重注册、再 `get_all_keys`；确认哪些 key 消失。
+5. 抓 master 日志 around -104：`TryVSegmentPutStart`、`AllocateAndInsertMetadata`、`PutEnd`、回滚/quota 释放。
+
+## 3. 对照
+
+- 用 NOF-232 的 28 key 清单/失败窗口证据核对模式（失败索引 +1..+16）。
+- 记录幻影 key 是否有 RESERVE/REMOVE、是否与后续 key 共用 offset。
+
+## 4. 只读代码定位（开发侧）
+
+- -104 失败回滚路径：metadata 插入时机、replica/quota 回滚、PUT_END/oplog 写入时机；为什么 `get_all_keys` 可见但无 PUT_END。
+
+## 5. 输出
+
+- `/tmp/nof233_phantom_keys.txt`：幻影 key 清单、失败窗口、日志、一句话结论。
+
+## 6. 边界
+
+- 新集群；不改代码/参数；etcd 8MiB；不碰旧集群/生产。
