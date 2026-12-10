@@ -1,0 +1,159 @@
+diff --git a/mooncake-store/src/master_client.cpp b/mooncake-store/src/master_client.cpp
+index 5f14d47..7ffc5a1 100644
+--- a/mooncake-store/src/master_client.cpp
++++ b/mooncake-store/src/master_client.cpp
+@@ -24,6 +24,8 @@
+ #include <ylt/coro_rpc/impl/coro_rpc_client.hpp>
+ #include <ylt/util/tl/expected.hpp>
+ 
++#include "rpc_helper.h"
++
+ #include "mooncake_logging.h"
+ #include "mutex.h"
+ #include "rpc_service.h"
+@@ -736,7 +738,15 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
+                 breakdown_log ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
+             if constexpr (std::is_void_v<ReturnType>) {
+-                result->result();
++                using VoidResponse = decltype(result->result());
++                if constexpr (TlExpected<VoidResponse>) {
++                    auto response = result->result();
++                    if (!response) {
++                        co_return tl::make_unexpected(response.error());
++                    }
++                } else {
++                    result->result();
++                }
+                 if (breakdown_log) {
+                     result_parse_us =
+                         std::chrono::duration_cast<std::chrono::microseconds>(
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index a6ec448..7ebfee5 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -8999,8 +8999,21 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
+         MetadataShardAccessorRW shard(this, retry_shard_idx.value());
+         auto& retry_tenant_state = shard->tenants[object_id.tenant_id];
+         if (GetGroupRoute(object_id.tenant_id, object_id.user_key)
+-                .has_value() ||
+-            retry_tenant_state.metadata.contains(key)) {
++                .has_value()) {
++            LOG(INFO) << "key=" << key << ", info=object_already_exists";
++            return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
++        }
++        auto existing_it = retry_tenant_state.metadata.find(key);
++        if (existing_it != retry_tenant_state.metadata.end()) {
++            if (!existing_it->second.AllReplicas(
++                    &Replica::fn_is_completed)) {
++                // A processing object is not a completed put: do not let a
++                // retry treat it as success. The original put will be
++                // finalized by its owner or reclaimed after lease expiry.
++                LOG(INFO) << "key=" << key << ", info=object_processing";
++                return tl::make_unexpected(
++                    ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
++            }
+             LOG(INFO) << "key=" << key << ", info=object_already_exists";
+             return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+         }
+@@ -9117,29 +9130,30 @@ auto MasterService::PutEndInternal(
+     SpDiag::PerfPoint pt_metadata(PerfKey::MASTER_PUT_END_METADATA,
+                                   SpDiag::PerfLevel::MODULE);
+     pt_metadata.Start();
++    auto is_target_replica = [replica_type](const Replica& replica) {
++        if (replica.is_vsegment_replica()) {
++            return replica_type == ReplicaType::ALL ||
++                   replica_type == ReplicaType::MEMORY ||
++                   replica_type == ReplicaType::VSEGMENT;
++        }
++        if (replica_type == ReplicaType::ALL) {
++            return (replica.is_memory_replica() &&
++                    !replica.has_invalid_mem_handle()) ||
++                   (replica.is_nof_replica() &&
++                    !replica.has_invalid_nof_handle());
++        }
++        if (replica_type == ReplicaType::MEMORY) {
++            return replica.is_memory_replica() &&
++                   !replica.has_invalid_mem_handle();
++        }
++        if (replica_type == ReplicaType::NOF_SSD) {
++            return replica.is_nof_replica() &&
++                   !replica.has_invalid_nof_handle();
++        }
++        return replica.type() == replica_type;
++    };
+     metadata.VisitReplicas(
+-        [replica_type](const Replica& replica) {
+-            if (replica.is_vsegment_replica()) {
+-                return replica_type == ReplicaType::ALL ||
+-                       replica_type == ReplicaType::MEMORY ||
+-                       replica_type == ReplicaType::VSEGMENT;
+-            }
+-            if (replica_type == ReplicaType::ALL) {
+-                return (replica.is_memory_replica() &&
+-                        !replica.has_invalid_mem_handle()) ||
+-                       (replica.is_nof_replica() &&
+-                        !replica.has_invalid_nof_handle());
+-            }
+-            if (replica_type == ReplicaType::MEMORY) {
+-                return replica.is_memory_replica() &&
+-                       !replica.has_invalid_mem_handle();
+-            }
+-            if (replica_type == ReplicaType::NOF_SSD) {
+-                return replica.is_nof_replica() &&
+-                       !replica.has_invalid_nof_handle();
+-            }
+-            return replica.type() == replica_type;
+-        },
++        is_target_replica,
+         [](Replica& replica) { replica.mark_complete(); });
+ 
+     if (object_meta.object_checksum.has_value() ||
+@@ -9202,19 +9216,12 @@ auto MasterService::PutEndInternal(
+             });
+     }
+ 
+-    // If the object is completed, remove it from the processing set.
+-    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
+-        accessor.InProcessing()) {
+-        accessor.EraseFromProcessing();
+-    }
+-
+     SyncCacheTotalAccounting(metadata);
+     // TODO: add inc_nof_cache_nums() (ranhaojia)
+     // 1. Set lease timeout to now, indicating that the object has no lease
+     // at beginning. 2. If this object has soft pin enabled, set it to be soft
+     // pinned.
+     metadata.GrantLease(0, default_kv_soft_pin_ttl_);
+-    PublishKvStored(key, replica_type, metadata, object_id.tenant_id);
+ 
+     // TODO(P99-diag): Temporarily disable PutEnd IO-pattern recording. The
+     // synchronous feedback path runs every 64 accesses and was observed to
+@@ -9257,11 +9264,27 @@ auto MasterService::PutEndInternal(
+             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
+         pt_object_oplog.End(result ? 0 : -1);
+         if (!result) {
++            // Never report success when the durable PUT_END was not queued:
++            // revert the completion and keep the key in the processing set so
++            // the client's retry can finish it instead of leaving a phantom
++            // object that disappears after replay.
++            metadata.VisitReplicas(
++                is_target_replica,
++                [](Replica& replica) { replica.mark_processing(); });
+             LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
+                          << ", err=" << static_cast<int>(result.error());
++            pt_metadata.End(-1);
++            pt_shard_lock_hold.End(-1);
++            return tl::make_unexpected(result.error());
+         }
+     }
+ 
++    PublishKvStored(key, replica_type, metadata, object_id.tenant_id);
++    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
++        accessor.InProcessing()) {
++        accessor.EraseFromProcessing();
++    }
++
+     pt_metadata.End(0);
+     pt_shard_lock_hold.End(0);
+     return {};
