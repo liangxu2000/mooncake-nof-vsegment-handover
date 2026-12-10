@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-234（PutEnd OpLog 入队失败一致性修复验证）已按用户授权改为 C，待执行**。用户 2026-12-10 明确指示：**正常 scp 传输 patch，不必顾虑 DLP 限制，出问题由用户承担**；测试 agent 直接传 `patches/nof234_putend_oplog_consistency.patch` 到 node2、应用、重编、跑 §2/§3。若被拦截，如实记录，不做改名/编码规避。NOF-233 根因：`master_service.cpp:9260` PutEnd 的 OpLog 入队失败（-1401）只打 WARNING、仍返回 ok；对象可见但无 PUT_END，重启丢失。修复 `ea1334a` 已推送分支与补丁。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-234（PutEnd OpLog 一致性修复验证）部分通过；client 侧 PutEnd 错误传播修复 `9422ccb` 已推送，待复验**。master 侧修复生效：PutEnd 入队失败不再返回 ok、失败 key 不可见；但 2 个 key（`key_14_vs`/`key_6_vs`）被 client 的 `OBJECT_ALREADY_EXISTS` 分支当成成功（`client_service.cpp:2917` 直接 `return {}`），重试的 PutStart 撞上 processing 对象后没有发 PutEnd，重启仍丢失 2 个。修复：`OBJECT_ALREADY_EXISTS` 时改为调用 `PutEnd(ReplicaType::ALL)` 完成既有对象，失败则返回错误。补丁 `patches/nof234_client_already_exists_fix.patch`（1,409 B）。§3 用新集群 `vseg_nof235`（nof234 重启卡 standby，lease keepalive 超时，另列环境/HA 问题）。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19747,6 +19747,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 # NOF-234（**PutEnd OpLog 入队失败一致性修复验证** · 2026-12-10 派）
 
 > **2026-12-10 用户授权 C**：用户明确指示**正常 scp 传 patch，不必顾虑 DLP 限制，出问题由用户承担**。测试 agent 直接从 handover 仓把 `patches/nof234_putend_oplog_consistency.patch` 传到 node2，应用、重编 4 目标、跑 §2/§3；若被拦截，如实记录，**不做改名/编码规避**。基线 D 变为可选，不再阻塞。
+>
+> **2026-12-10 复验结果（部分）**：master 侧修复生效（`status=TASK_PENDING_LIMIT_EXCEEDED`、失败 key 不可见）；但 2 个 key（`key_14_vs`/`key_6_vs`）被 client 的 `client_service.cpp:2917` `OBJECT_ALREADY_EXISTS` 分支直接 `return {}` 计为成功，重试的 PutStart 撞上 processing 对象后没发 PutEnd，重启丢失。修复 `9422ccb`：`OBJECT_ALREADY_EXISTS` 时调用 `PutEnd(ReplicaType::ALL)` 完成既有对象，失败返回错误；补丁 `patches/nof234_client_already_exists_fix.patch`（1,409 B）。复验需**重编 client/bench**。§3 用新集群 `vseg_nof235`；nof234 重启卡 standby（etcd lease keepalive 超时）单列 HA/环境问题，不删 etcd stale 记录。
 
 > NOF-233 根因：PutEnd 的 OpLog 入队失败（-1401）被忽略，仍返回 `status=ok`；对象可见但无 PUT_END，重启丢失。修复 `ea1334a`：失败时把目标 replica 回退为 PROCESSING、保持对象在 processing 集合、**返回错误**；`PublishKvStored`/`EraseFromProcessing` 移到入队成功之后。
 
