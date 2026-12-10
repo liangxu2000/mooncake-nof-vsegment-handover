@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-221（vsegment 多成员重启恢复缺陷诊断）已派（2026-12-09），待回执**。NOF-220 的 §3/§4.1/§4.2 通过（单 burst 8GiB、终态 24.04GiB/6154、payload 0 错、P99 -1.2%）；§4.3 重启失败（cap=0、enabled=0、-1013 SLOT_MIGRATING），**单列为恢复缺陷**，先诊断是基线多成员问题还是淘汰相关；NOF-219 现场保持，不清 etcd。V3 代码 `7afedac` 不因此判失败；PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-222（nof219 重启恢复时序探针：租约/认领时间假设）已派（2026-12-10），待回执**。NOF-221 已排除“基线多成员”和“淘汰相关”：nof221（2GiB/member_count=2）无淘汰与淘汰后重启均通过；nof219（32GiB/6154key）重启后 reconcile 只出现一次 `foreign=1`、不翻转 `owned_by_me`，cap=0/-1013。下一步只验证**时间/租约**假设：重启 nof219 后每 5s 采样最多 180s，看 `foreign→owned_by_me` 是否在旧 owner 租约（`client_live_ttl_sec` 默认 60s）后翻转；不翻转再抓线程栈。V3 代码 `7afedac` 不因此判失败；PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19306,3 +19306,38 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 - `vseg_nof219` 只读；不清 etcd、不 unregister、不改参/代码。
 - 对照用新集群/新前缀；不碰旧集群、ql 生产、plain_nof197。
 - 若需清 `vseg_nof219` 的 quota 前缀，先回报，由开发侧/用户授权后再做。
+
+---
+
+# NOF-222（**nof219 重启恢复时序探针** · 只读 + 时间采样 · 2026-12-10 派）
+
+> NOF-221 已排除“基线多成员”和“淘汰相关”：nof221（2GiB/member_count=2）无淘汰与淘汰后重启都通过；nof219（32GiB/6154key）重启后 reconcile 只出现一次 `foreign=1`、不翻转 `owned_by_me`。本单只验证**时间/旧 owner 租约**假设，不改代码、不清 etcd。
+
+## 0. 一句话
+
+重启 nof219 master 后每 5s 采样 `cap/enabled/create_success/owned_by_me/foreign`，最多 180s，看 `foreign→owned_by_me` 是否在旧 owner 租约（`client_live_ttl_sec` 默认 60s）后翻转；不翻转再抓线程栈。
+
+## 1. 准备
+
+- 停 nof221 master（释放 target 同 LBA；etcd 保留，不 unregister）。
+- 起 nof219 master（同 etcd 前缀/端口/参数）；记录启动时间。
+
+## 2. 时间采样（每 5s，最多 180s）
+
+记录：`cap / enabled / create_success_total / owned_by_me / foreign / SLOT_MIGRATING 计数 / 一次 sample read 状态`。
+同时抓日志：第二次 `reconcile stats` 是否出现、`owned_by_me=1` 时间、`enabled=1` 时间、`auto-plan` 行。
+
+- 若在 ~60s（或某个固定租约）后翻转 → **恢复正确，属旧 owner 租约/时序**；记录实际耗时。
+- 若 180s 仍不翻转 → 停手，抓 `gdb -p <pid> -batch -ex 'thread apply all bt'` 一次 + 日志，回报“非租约、疑似卡住”。
+
+## 3. 输出
+
+- `/tmp/nof222_timeline.txt`：时间戳/指标/读状态/关键日志。
+- 回执首行：`翻转（耗时 X s）` / `未翻转（已抓栈）` / `阻塞（原因）`。
+- 附 `thread apply all bt`（若未翻转）。
+
+## 4. 边界
+
+- 只读/只重启，不改代码/参数；不删 etcd、不 unregister。
+- 停 nof221 仅为释放 target LBA；不碰旧集群、ql 生产、plain_nof197。
+- 不清理 nof219/nof221，等裁定。
