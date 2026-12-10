@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-232（淘汰重写路径复现：32GiB 写满→淘汰→重启前后低区探针 + 2MiB stripe 对比）已派（2026-12-10），待回执**。NOF-231 通过：无淘汰 64GiB/8192 key 重启后全量 verify 0 失配，含最早写入、位于每成员前 1GiB 的前 512 key ⇒ **排除早期写入/布局竞态**，根因锁定在**淘汰相关的写/重写/range 复用路径**。NOF-232 用 2×16GiB/32GiB 复现原场景，在**重启前**用探针读低区存活 key，并做 2MiB stripe 级比对，区分“淘汰/重写时已坏”与“重启恢复时坏”。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-232（淘汰重写路径复现：32GiB 写满→淘汰→重启前后低区探针 + 2MiB stripe 比对）已裁定 A，继续执行**。NOF-231 已排除早期写入/布局竞态。NOF-232 首轮用 `--num_keys=4096` 只把 32GiB 恰好填满（8192 key），不溢出、不触发 full；按历史 NOF-217/219 口径改用 `--num_keys=8192`（2 段 → 16384 次/64GiB，超写 2×）触发淘汰，再跑重启前低区探针（含 2MiB stripe 比对）与重启后复查。当前 8192-key 满场景作为起点，允许被超写覆盖。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19659,6 +19659,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 # NOF-232（**淘汰重写路径复现：32GiB 写满→淘汰→重启前后低区探针 + 2MiB stripe 对比** · 2026-12-10 派）
 
+> **2026-12-10 阻塞裁定：选 A。** `--num_keys=4096`（2 段 → 8192 key/32GiB）只把池子恰好填满，不溢出、不会出现 Put 失败，故不触发 `nof_full`/淘汰。按历史 NOF-217/219 口径改用 `--num_keys=8192`（2 段 → 16384 次/64GiB，超写 2×）触发 V3 淘汰；当前 8192-key 满场景作为起点，允许被超写覆盖。随后执行 §3 重启前低区探针（含 2MiB stripe 比对）与 §4 重启后复查。verify 用 `--strict_segment_placement=false`。
+
 > NOF-231 已排除早期写入/布局竞态：无淘汰 8192 key 重启后 0 失配。现在用 **2×16GiB/32GiB 写满触发淘汰**复现原场景，并在**重启前**用探针读低区存活 key，区分“淘汰/重写时已坏”与“重启恢复时坏”。
 
 ## 1. 准备
@@ -19668,7 +19670,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 ## 2. 写满 + 淘汰
 
-- `--num_keys=4096`（2 段 → 8192 key/32GiB）写满；触发 V3 淘汰 burst；等稳定。
+- `--num_keys=8192`（2 段 → 16384 次/64GiB，超写 2×）触发 V3 淘汰 burst；等稳定。
+- 注：`--num_keys=4096`（8192 key/32GiB）只填满、不溢出，不会触发 full；这是本单首轮阻塞的原因。
 - 记录：`nof_full` 次数、`evict_nof_media` 行、`burst_target/freed`、终态 used/keys。
 
 ## 3. 重启前探针（关键）
