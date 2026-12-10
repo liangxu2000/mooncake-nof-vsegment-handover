@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-230（早期写入 vs 淘汰重写：无淘汰 64GiB 全量写 + 布局时间线 + 低区校验）已派（2026-12-10），待回执**。NOF-229 已证明：**新的低区写入（offset 8MiB）在重启+重注册后仍精确匹配**，说明当前低区写路径/读映射正确、target 无保留区；318 个老 key 的坏数据是**历史内容**。现在两种可能：① vsegment 两成员布局稳定前的早期写入（前 512 key / 2GiB）写到了旧布局；② 淘汰后重试/重写路径没有真正写数据（最老的 key 先被淘汰）。NOF-230 用**无淘汰的 64GiB 满量写 + 布局时间线**区分。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-230（无淘汰 64GiB 全量写 + 布局时间线 + 低区校验）已裁定 A 并待回执**。NOF-229 已证明当前低区写入可持久、读映射正确；318 个老 key 是历史内容。NOF-230 用新前缀 `vseg_nof230`、2×32GiB @ **base=32GiB**（物理 32–64GiB，保留旧 nof219 的 0–16GiB），**先做 base 预检**（确认 member base_offset=32GiB + 单 probe），再 `--num_keys=4096`（8192 key/32GiB，不淘汰）跑布局时间线与重启全量 verify，区分“早期写入/布局竞态”与“淘汰后重写未落数据”。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19586,6 +19586,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 ---
 
 # NOF-230（**早期写入 vs 淘汰重写：无淘汰 64GiB 全量写 + 布局时间线 + 低区校验** · 2026-12-10 派）
+
+> **2026-12-10 裁定：选 A（base=32GiB），但必须先做 base 预检。** 新集群用独立前缀 `vseg_nof230`，旧 nof219 在 target 0–16GiB，新集群注册 2×32GiB @ **base=32GiB**，物理范围 32–64GiB，不重叠、不抹旧数据。注册后**先解码 `vsegment_create`/Status 确认 member `base_offset=32GiB`，并做单 4MiB probe 写入/读回**；若发现 base 被当成 0、或任何越界/覆盖 0–16GiB 的迹象，**立即停手，不得 bulk 写**。确认 base 正确后再跑：`--num_keys=4096`（2 段 → 8192 key/32GiB，逻辑 64GiB，不触发淘汰）。若注册因 identity/CAS 失败，回报，**不要 unregister 旧集群**，等 B/C 裁定。
 
 > NOF-229 证明当前低区写入可持久、读映射正确；318 个老 key 是历史内容。两种可能：① 两成员布局稳定前的早期写入（前 512 key / 2GiB）写到了旧布局；② 淘汰后重试/重写路径没有真正写数据（最老的 key 先被淘汰）。本单用**无淘汰**的 64GiB 满量写区分。
 
