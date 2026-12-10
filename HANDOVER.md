@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-225（隔离 etcd 临时调大 + v2 恢复验证 + 43046 batch 取证）已派（2026-12-10），待回执**。NOF-224 暴露新根因：重启后首个 durable batch 3,203,316 B > etcd 默认 2MiB，`TxnCompareAndPut` 持续 `ResourceExhausted`，durable 卡在 `sequence_id=43046`，导致 `enabled=0/read -1013`；v2 owner 修复未被真正验证。本单在隔离 etcd 12379 临时加 `--max-request-bytes=8MiB` 打通 durable，验证 v2，并解码 43046 batch 供代码侧分片/紧凑化（NOF-226）。**调大 etcd 仅测试偏差，不作为生产修复。** PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-227（恢复后 320/6144 key payload mismatch 只读定位）已派（2026-12-10），待回执**。NOF-225 已证实 etcd 2MiB 上限根因并打通 durable：v2 owner 修复通过（`owned_by_me=1`、`enabled=1`、`ready=1/1`、读不再 -1013）；`create_success=0` 属“恢复而非新建”的口径问题；但出现新数据面问题：320/6144 key payload 不符，两次重启复现，NOF-220 重启前为 0。etcd 8MiB 暂保留，待 NOF-226（3.2MB `recovery_reconcile` full_state 拆分/压缩）用默认 2MiB 复验时回退。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19438,6 +19438,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 # NOF-225（**隔离 etcd 临时调大 + v2 恢复验证 + 43046 batch 取证** · 2026-12-10 派）
 
+> **2026-12-10 结果/裁定**：etcd 2MiB 上限根因证实；调大后 durable 越过 43046，v2 owner 修复通过（`owned_by_me=1`、`enabled=1`、`ready=1/1`、读不再 -1013）。`create_success=0` 属“恢复而非新建”的口径，判据改为 `vsegments=1 && enabled=1 && partitions_installed=1`。43046 是**单条** `recovery_reconcile` full_state 记录（`operation_vsegments=6144`，JSON 2.4MB → base64 3.2MB），NOF-226 修。新问题：320/6144 key payload mismatch，两次重启复现，单列 NOF-227。etcd 8MiB 暂保留；NOF-226 用默认 2MiB 复验时回退（备份 `/tmp/nof225_etcd_cmdline.bak`）。
+
 > 新根因：重启后首个 durable batch 3,203,316 B > etcd 默认 2MiB，`TxnCompareAndPut` 持续 `ResourceExhausted`，durable 卡在 seq 43046，`enabled=0` / 读 `-1013`。本单只在隔离测试 etcd 上临时调大 `--max-request-bytes`，打通 durable，验证 v2 owner 修复；同时解码 43046 batch 供代码侧分片/紧凑化。**调大 etcd 仅测试偏差，不作为生产修复。**
 
 ## 1. 环境
@@ -19469,3 +19471,37 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 - 调大 etcd 是测试环境偏差，回执需标注；不作为生产方案。
 - 不改代码/参数（除 etcd 上限）；不删 etcd、不 unregister、不碰生产/旧集群。
+
+---
+
+# NOF-227（**恢复后 320/6144 key payload mismatch 只读定位** · 2026-12-10 派）
+
+> NOF-225 已打通恢复链路（owned_by_me=1、enabled=1、ready=1/1、无 -1013），但 6144 个存活 key 中 320 个 payload 不符，两次重启完全复现；NOF-220 重启前 payload mismatch=0。属于**恢复后的数据面问题**，与 etcd 上限无关。本单只读定位，不改代码/参数，etcd 保持 8MiB。
+
+## 1. 输入
+
+- `vseg_nof219` master pid 1963823；cap=32GiB、keys=6144、used=25769803776、mismatch 320。
+- 日志：`/tmp/nof225_rd_all.log`、`/tmp/nof225_rd_r2.log`、`/tmp/nof225_master_r2.log`。
+- 记录：`/tmp/nof225_batch_33029.json`（`recovery_reconcile`，`state.operation_vsegments` len=6144）、`/tmp/nof225_allkeys.txt`。
+- 不重启、不改参、不删 etcd、不 unregister。
+
+## 2. 取证
+
+1. **提取 320 key**：从两次读日志抓 `Measured read payload mismatch`（318 行）+ 2 个 `_vs` key；按 segment（149/151）、index 桶（0/512/.../7168）、slot 归类。
+2. **样本 10 个**（跨两段/多个桶）：记录 key、预期填充模式/seed、实际 payload 头部/hash；判断实际内容是否为**另一个 key 的预期数据**（错位）、全零、旧数据。
+3. **映射对比**：解码 batch 33029 的 `state.operation_vsegments`，取样本 key 的 entry，记录 `segment_id/base_offset/length/stripe/member/endpoint`；与：
+   - 当前读路径实际访问的段/offset；
+   - 重启前映射（43046 之前的 oplog batch，或 NOF-220 重启前的状态/日志）；
+   对比是否错位、缺失、重复或 endpoint 不匹配。
+4. **模式分析**：320 key 是否集中在“淘汰后再写回”的 key、free-range 边界、某个 stripe/member、某个 `_vs` 族；两次重启的 mismatch 集合是否完全相同（确定性）。
+5. **结论**：`recovery_reconcile/operation_vsegments` 映射/offset 错位 / 数据陈旧 / 记录解析错误 / 无法判断；附证据。
+
+## 3. 输出
+
+- `/tmp/nof227_payload_mismatch.txt`：320 key 清单、10 个样本的期望/实际/映射对比、模式统计、结论。
+- 回执首行：`定位完成` / `阻塞（原因）`。
+
+## 4. 边界
+
+- 只读；不改代码/参数/etcd；不重启、不 unregister；不碰旧集群/生产。
+- 若需要写探针/改代码，先回报，不在本单内做。
