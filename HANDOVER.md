@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-234（PutEnd OpLog 入队失败一致性修复验证）已派（2026-12-10），待回执**。NOF-233 根因锁定：`master_service.cpp:9260` PutEnd 的 `AppendOpLogVisibleBeforeDurable` 返回 -1401 时只打 WARNING、仍返回 ok；对象留在内存/SSD 可见但无 PUT_END，重启 replay 后丢失（8/8 幻影；NOF-232 的 28 丢失同源）。修复 `ea1334a`：入队失败时把目标 replica 回退为 PROCESSING、保持对象在 processing 集合、**返回错误**；`PublishKvStored`/`EraseFromProcessing` 移到入队成功之后。补丁 `patches/nof234_putend_oplog_consistency.patch`（4,685 B）。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-234（PutEnd OpLog 入队失败一致性修复验证）已裁定 A+D，待执行**。NOF-233 根因锁定：`master_service.cpp:9260` PutEnd 的 OpLog 入队失败（-1401）只打 WARNING、仍返回 ok；对象可见但无 PUT_END，重启丢失。修复 `ea1334a` 已推送分支与补丁。**环境阻塞**：node2 无 handover 仓/patch，DLP 拦截 .cpp/.patch 传输。裁定：**D** 先用未修复二进制跑 NOF-233 基线（固化 8/8 幻影 + 超写 28 丢失）；**A** 由用户侧把补丁放到 node2 `/home/l00955908/nof215/patches/nof234_putend_oplog_consistency.patch`，测试 agent 应用+重编（或用户侧改完重编后告知）。**不授权 C**（不尝试会被拦的传输）。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19745,6 +19745,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 ---
 
 # NOF-234（**PutEnd OpLog 入队失败一致性修复验证** · 2026-12-10 派）
+
+> **2026-12-10 环境阻塞裁定：A + D，不选 C。** node2 无 handover 仓/patch，DLP 拦截 .cpp/.patch。**D**：先用未修复二进制跑 NOF-233 基线（固化 8/8 幻影 + 超写 28 丢失）。**A**：用户侧把 `patches/nof234_putend_oplog_consistency.patch` 放到 node2 `/home/l00955908/nof215/patches/nof234_putend_oplog_consistency.patch`，测试 agent 应用+重编；或用户侧改完重编后告知。**C 不授权**（不尝试会被拦的传输）。
 
 > NOF-233 根因：PutEnd 的 OpLog 入队失败（-1401）被忽略，仍返回 `status=ok`；对象可见但无 PUT_END，重启丢失。修复 `ea1334a`：失败时把目标 replica 回退为 PROCESSING、保持对象在 processing 集合、**返回错误**；`PublishKvStored`/`EraseFromProcessing` 移到入队成功之后。
 
