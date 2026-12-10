@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-227（恢复后 320/6144 key payload mismatch 只读定位）已派（2026-12-10），待回执**。NOF-225 已证实 etcd 2MiB 上限根因并打通 durable：v2 owner 修复通过（`owned_by_me=1`、`enabled=1`、`ready=1/1`、读不再 -1013）；`create_success=0` 属“恢复而非新建”的口径问题；但出现新数据面问题：320/6144 key payload 不符，两次重启复现，NOF-220 重启前为 0。etcd 8MiB 暂保留，待 NOF-226（3.2MB `recovery_reconcile` full_state 拆分/压缩）用默认 2MiB 复验时回退。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-228（低区 payload 损坏：logical<2GiB / 每成员 1GiB 只读探针 + 目标侧取证 + 代码审查入口）已派（2026-12-10），待回执**。NOF-227 已把失效边界精确到 `logical_offset < 2GiB`（= 每成员物理 <1GiB，ROUND_ROBIN 512×2MiB）：低区存活 key **100% 失配**（318/318），高区 5824 个零失配；元数据链路（reserve/PUT_END/operation_vsegments/checksum）完全自洽；重启前 0 失配。判定为**区域型物理覆盖/重绑**，非映射错位、非淘汰。已授权只读读探针与目标侧取证；NOF-228 先分类“全零/header/别的 key/旧数据”。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19476,6 +19476,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 # NOF-227（**恢复后 320/6144 key payload mismatch 只读定位** · 2026-12-10 派）
 
+> **2026-12-10 结果**：失效边界精确到 `logical_offset < 2GiB`（= 每成员物理 <1GiB，ROUND_ROBIN 512×2MiB）。低区存活 key 318/318 全失配，高区 5824 个零失配；元数据链路（VSEGMENT_RESERVE/PUT_END/operation_vsegments/checksum）自洽；重启前 verify=0。判定**区域型物理覆盖/重绑**，非映射错位、非淘汰、非记录解析。待读探针分类实际字节。
+
 > NOF-225 已打通恢复链路（owned_by_me=1、enabled=1、ready=1/1、无 -1013），但 6144 个存活 key 中 320 个 payload 不符，两次重启完全复现；NOF-220 重启前 payload mismatch=0。属于**恢复后的数据面问题**，与 etcd 上限无关。本单只读定位，不改代码/参数，etcd 保持 8MiB。
 
 ## 1. 输入
@@ -19505,3 +19507,42 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 - 只读；不改代码/参数/etcd；不重启、不 unregister；不碰旧集群/生产。
 - 若需要写探针/改代码，先回报，不在本单内做。
+
+---
+
+# NOF-228（**低区 payload 损坏：logical<2GiB / 每成员 1GiB · 只读探针 + 目标侧取证 + 代码审查入口** · 2026-12-10 派）
+
+> NOF-227：低区存活 key 100% 失配，高区 0；元数据自洽；重启前 0。判定区域型物理覆盖/重绑，非映射错位、非淘汰。本单只读分类实际字节 + 目标侧取证；**已授权编译只读探针（不改仓库源码）**。不改代码/参数/etcd，不重启、不 unregister。
+
+## 1. 读探针（已授权）
+
+- 可在 `/tmp` 编译一个**只读**独立工具（不修改仓库源码），读取 10 个失配 key + 2 个正常 key（低区/高区各 1），dump 首/尾 256B + hash，与 `FillPattern(seed)` 比较。
+- 分类：全零 / 固定 header / 另一个 key 的数据 / 旧数据（淘汰前内容）/ 其他。
+- 每个样本记录：key、seed、logical_offset、member 映射、实际字节分类。
+
+## 2. 目标侧取证（已授权，若可登录）
+
+- 149/151 的 namespace/PSegment 前 1GiB：只读 hexdump/读取，检查是否为 RAID0/namespace header、是否被重写；target 日志是否有 namespace reset/format；确认 target 是否重启过。
+- 若无法登录：回报阻塞，保留读探针结果；不要尝试写/格式化。
+
+## 3. 交叉核对
+
+- 低区 318 个存活 key 是否 100% 失配；高区 5824 是否 0；重启前 verify 是否 0。
+- 实际字节是否等于某个已知 header / 另一个 key 的 FillPattern / 旧数据。
+- 对照：64MiB、2GiB 测试重启后**未做 payload 校验**（只做读成功/verify=false），不能作为“低区正常”的反证。
+
+## 4. 代码审查入口（开发侧）
+
+- `MountNoFSegment` / `NoFSegmentManager::MountSegment` / `OffsetBufferAllocator` / target registration；
+- vsegment member `base_offset=0` 与“每成员前 1GiB”保留区的关系；
+- `recovery_reconcile`/rebind 是否写/零低区；
+- 为什么边界恰好是每成员 1GiB（512×2MiB）。
+
+## 5. 输出
+
+- `/tmp/nof228_lowregion.txt`：样本字节分类、目标侧发现、一句话结论（header/零/别的 key/旧数据）。
+- 回执首行：`定位完成` / `阻塞（原因）`。
+
+## 6. 边界
+
+- 只读；不改代码/参数/etcd；不重启、不 unregister；目标侧仅只读；不碰生产/旧集群。
