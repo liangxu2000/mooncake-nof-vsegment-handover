@@ -105,7 +105,7 @@
 
 - **用户约束（2026-11-26 确认，后续不再提）**：① `stripe=2MiB` 固定，**不采用 4MiB/每 key 单 member 方案**——用 vsegment 就是要 key 拆到多个 member；② master/etcd 必须在**远端 node4**，不移到 node2；③ 当前只做 **member_count=2 / 双 target**，不加第三 target；④ **暂不改 vsegment 逻辑代码**。调优路线：**先拆解定位、再定向调**，不再逐个试已证否的旋钮（qpairs/workers/partitions/extent/layout/chunk）。
 
-- 当前任务：**NOF-229（低区写穿实验 + 目标 namespace 配置只读检查）已派（2026-12-10），待回执**。NOF-228 已排除全零/固定 header/本 run 任一已知 seed：低区 10 个样本均为**非零高熵、逐 key 唯一、无公共前缀**；高区对照精确匹配；target 20h 未重启、无 reset/format。原始物理 hexdump 未授权（有扰动风险）。下一步用**受控写穿**区分“低区写入未落盘/被丢弃”与“读映射错误”，并只读检查 target namespace 是否对前 1GiB 有保留/元数据区。PR #5 仍 Ready；NOF-214 暂不执行。
+- 当前任务：**NOF-230（早期写入 vs 淘汰重写：无淘汰 64GiB 全量写 + 布局时间线 + 低区校验）已派（2026-12-10），待回执**。NOF-229 已证明：**新的低区写入（offset 8MiB）在重启+重注册后仍精确匹配**，说明当前低区写路径/读映射正确、target 无保留区；318 个老 key 的坏数据是**历史内容**。现在两种可能：① vsegment 两成员布局稳定前的早期写入（前 512 key / 2GiB）写到了旧布局；② 淘汰后重试/重写路径没有真正写数据（最老的 key 先被淘汰）。NOF-230 用**无淘汰的 64GiB 满量写 + 布局时间线**区分。PR #5 仍 Ready；NOF-214 暂不执行。
 - 暂缓：**NOF-214（SPDK diff）暂不执行**——等用户确认是否提交 SPDK；以下为任务书保留：
   - 背景：NOF-213 找到真源码：Mooncake 目标树在 node3 `/home/yin/nof/mooncake-vesegment`（`be10be29`，目标 `7010f12` 的干净祖先）；SPDK 真源码在 node3 `mooncake-nof-vsegment/build/spdk-e12b7cb-src`（`bd5ee124`，父 `e12b7cb`，3 文件 `+285/−1`）。目标 `urma_enable_v4 @ dec6309` 比 `e12b7cb` 领先 31 提交，且 3 个文件在目标里已大改（`lib/nvme/nvme_urma.c +494/−97`、`lib/nvmf/urma.c +801/−107`、`bdev_nvme.c +36/−1`），本地 diff 不能假设直接 apply。
   - A 段（node3 SPDK）：返回 3 个文件的完整 unified diff（实际路径以仓库为准），以及 `git show --stat bd5ee124`；不要回传 26k 行全树 diff。
@@ -19553,6 +19553,8 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 # NOF-229（**低区写穿实验 + 目标 namespace 配置只读检查** · 2026-12-10 派）
 
+> **2026-12-10 结果**：新 key 写入低区（`logical_offset=8MiB`，member0 前 1GiB）→ 同进程读回匹配 → master 重启+重注册后新客户端读回仍匹配（xxh64 不变）。低区当前**可写且 durable**，读映射正确；target namespace 无起始保留区、22h 未重启。318 个老 key 仍稳定失配 ⇒ 属**历史内容**（旧数据/原写入未真正落盘），不是当前写路径/映射。下一步 NOF-230 区分“布局稳定前早期写入”与“淘汰后重写未落数据”。
+
 > NOF-228：低区实际字节为非零高熵、逐 key 唯一、非任何已知 seed/全零/固定 header；高区对照正确；target 20h 未重启。原始物理 hexdump 不授权（扰动风险）。用**受控写穿**区分“低区写入未落盘/被丢弃”与“读映射错误”。
 
 ## 1. 受控写穿（测试环境，允许重启）
@@ -19580,3 +19582,35 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 
 - 仅测试环境；不改仓库代码/参数；允许为 probe 重启 master；不做原始物理 dump；不碰生产/旧集群。
 - 若写穿会覆盖唯一现场，先回报再决定。
+
+---
+
+# NOF-230（**早期写入 vs 淘汰重写：无淘汰 64GiB 全量写 + 布局时间线 + 低区校验** · 2026-12-10 派）
+
+> NOF-229 证明当前低区写入可持久、读映射正确；318 个老 key 是历史内容。两种可能：① 两成员布局稳定前的早期写入（前 512 key / 2GiB）写到了旧布局；② 淘汰后重试/重写路径没有真正写数据（最老的 key 先被淘汰）。本单用**无淘汰**的 64GiB 满量写区分。
+
+## 1. 新集群（无淘汰）
+
+- 新建 `vseg_nof230`（独立前缀/端口），2 PSegment × **32GiB**（逻辑 64GiB），`member_count=2`、`stripe=2MiB`；master 参数同前；etcd 8MiB。
+- 写 8192×4MiB（32GiB），剩余 32GiB → **不应触发任何淘汰**；确认无 `VSegment NoF full`、无 `evict_nof_media`。
+- 写入前 10s 每 0.5s 采样 `VSegment Status`：`member_count/enabled/generation/capacity`，记录第二个成员/布局何时稳定。
+
+## 2. 重启 + 全量校验
+
+- 重启 master，重注册两段，等 `All owned slots ready`。
+- 全量 verify 8192 key；重点比较 `logical_offset<2GiB` 的前 512 key 与高区。
+- 判定：
+  - 前 512 失配 → **早期写入/布局竞态**（与淘汰无关）；
+  - 前 512 全对 → 问题在**淘汰后重写路径**（候选②），转查重试/重写。
+
+## 3. 可选：淘汰重写探针
+
+- 若无淘汰场景干净，在旧集群对一个被淘汰的 key 做重写，立刻用 NOF-229 探针读回（不重启），看重写是否真正写入；再重启读回。
+
+## 4. 输出
+
+- `/tmp/nof230_layout_timeline.txt`、`/tmp/nof230_verify.txt`：布局时间线、前 512/高区失配数、结论（早期写入 / 淘汰重写）。
+
+## 5. 边界
+
+- 新集群/新前缀；不碰 `nof219`/旧集群/生产；不改代码/参数；允许重启 master；etcd 保持 8MiB。
