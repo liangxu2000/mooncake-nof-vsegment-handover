@@ -1,0 +1,285 @@
+diff --git a/mooncake-store/include/ha/oplog/ordered_oplog_writer.h b/mooncake-store/include/ha/oplog/ordered_oplog_writer.h
+index e7fce87..ff6fea4 100644
+--- a/mooncake-store/include/ha/oplog/ordered_oplog_writer.h
++++ b/mooncake-store/include/ha/oplog/ordered_oplog_writer.h
+@@ -15,6 +15,9 @@ namespace mooncake {
+ 
+ struct OrderedOpLogWriterConfig {
+     size_t max_entries_per_batch{1024};
++    // etcd 默认 --max-request-bytes 为 1.5MiB；按 base64 编码后的估算字节
++    // 提前封批，避免多条中等记录拼成超过 etcd 上限的单个 value。
++    size_t max_batch_bytes{1024 * 1024};
+     DurablePrefix initial_durable_prefix{};
+ };
+ 
+diff --git a/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp b/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
+index 6ad1ef0..3b505e3 100644
+--- a/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
++++ b/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
+@@ -50,8 +50,22 @@ struct OrderedOpLogWriter::Impl {
+         if (batch_busy || committed_entries.empty()) {
+             return;
+         }
+-        const size_t count =
++        // Bound the batch by encoded bytes as well as entry count: etcd rejects
++        // a request whose value exceeds --max-request-bytes (default 1.5MiB)
++        // and the batch JSON base64-encodes every payload.
++        size_t count = 0;
++        size_t encoded_bytes = 0;
++        const size_t max_count =
+             std::min(committed_entries.size(), config.max_entries_per_batch);
++        for (; count < max_count; ++count) {
++            const auto& entry = committed_entries[count].entry;
++            const size_t entry_bytes =
++                4 * ((entry.payload.size() + 2) / 3) +
++                entry.tenant_id.size() + entry.object_key.size() + 64;
++            if (count > 0 && encoded_bytes + entry_bytes > config.max_batch_bytes)
++                break;
++            encoded_bytes += entry_bytes;
++        }
+         ready_entries.reserve(count);
+         for (size_t i = 0; i < count; ++i) {
+             ready_entries.push_back(std::move(committed_entries.front()));
+diff --git a/mooncake-store/src/vsegment/vsegment_ha.cpp b/mooncake-store/src/vsegment/vsegment_ha.cpp
+index 0634ff6..60897c2 100644
+--- a/mooncake-store/src/vsegment/vsegment_ha.cpp
++++ b/mooncake-store/src/vsegment/vsegment_ha.cpp
+@@ -1,15 +1,50 @@
+ #include "vsegment/vsegment_ha.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <mutex>
+ #include <unordered_set>
+ 
+ #include "master_perf.h"
+ #include "mooncake_logging.h"
++#include "utils/zstd_util.h"
+ 
+ namespace mooncake::vsegment {
+ namespace {
+ 
++// A single etcd request defaults to --max-request-bytes=1.5MiB and the batch
++// JSON base64-encodes the payload, so keep the compressed snapshot well below
++// that. Full checkpoints grow with in-flight operations; compression keeps the
++// common case far under this cap and an oversized record fails explicitly
++// instead of being silently dropped.
++constexpr size_t kVSegmentStatePayloadLimit = 768 * 1024;
++constexpr size_t kVSegmentStateMaxDecompressedSize = 64 * 1024 * 1024;
++
++bool IsZstdFrame(const std::string& payload) {
++    static constexpr unsigned char kZstdMagic[4] = {0x28, 0xB5, 0x2F, 0xFD};
++    return payload.size() >= sizeof(kZstdMagic) &&
++           std::memcmp(payload.data(), kZstdMagic, sizeof(kZstdMagic)) == 0;
++}
++
++// New records are zstd-compressed JSON; legacy records are plain JSON.
++bool DecodeVSegmentPayload(const std::string& payload, std::string* json,
++                           std::string* detail) {
++    if (!IsZstdFrame(payload)) {
++        *json = payload;
++        return true;
++    }
++    try {
++        auto bytes = zstd_decompress(
++            reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
++            kVSegmentStateMaxDecompressedSize);
++        json->assign(bytes.begin(), bytes.end());
++        return true;
++    } catch (const std::exception& error) {
++        if (detail != nullptr) *detail = error.what();
++        return false;
++    }
++}
++
+ bool SameState(const VSegmentStateSnapshot& left,
+                const VSegmentStateSnapshot& right) {
+     // 写路径加速：结构化字段比较（各 struct 已提供 operator==），替代原先
+@@ -141,10 +176,38 @@ ErrorCode OrderedOpLogVSegmentCommitter::CommitDeferred(
+     pt_serialize.Start();
+     std::string payload;
+     struct_json::to_json(record, payload);
++    std::string encoded;
++    try {
++        auto compressed = zstd_compress(payload, 3);
++        encoded.assign(compressed.begin(), compressed.end());
++    } catch (const std::exception& error) {
++        if (detail) *detail = error.what();
++        pt_serialize.End(-1);
++        return ErrorCode::INVALID_PARAMS;
++    }
++    if (encoded.size() > kVSegmentStatePayloadLimit) {
++        if (detail)
++            *detail = "vsegment state payload too large: json=" +
++                      std::to_string(payload.size()) +
++                      " compressed=" + std::to_string(encoded.size()) +
++                      " limit=" + std::to_string(kVSegmentStatePayloadLimit);
++        pt_serialize.End(-1);
++        return ErrorCode::INVALID_PARAMS;
++    }
++    if (record.full_state) {
++        // Full checkpoints are rewritten after restarts / revision jumps and
++        // are the only records large enough to approach the etcd value limit.
++        LOG(INFO) << "vsegment_full_state_commit partition_id="
++                  << state.partition_id << " revision="
++                  << state.metadata_revision
++                  << " operations=" << state.operation_vsegments.size()
++                  << " json_bytes=" << payload.size()
++                  << " compressed_bytes=" << encoded.size();
++    }
+     OpLogEntry entry;
+     entry.op_type = OpType::VSEGMENT_STATE;
+     entry.object_key = state.partition_id;
+-    entry.payload = std::move(payload);
++    entry.payload = std::move(encoded);
+     entry.checksum = ComputeOpLogChecksum(entry.payload);
+     std::string validation_detail;
+     if (!ValidateOpLogEntrySize(entry, &validation_detail)) {
+@@ -292,8 +355,12 @@ ErrorCode ReplayVSegmentState(
+             return ErrorCode::CHECKSUM_MISMATCH;
+         }
+         VSegmentOpLogRecord record;
++        std::string json;
++        if (!DecodeVSegmentPayload(entry.payload, &json, detail)) {
++            return ErrorCode::INVALID_PARAMS;
++        }
+         try {
+-            struct_json::from_json(record, entry.payload);
++            struct_json::from_json(record, json);
+         } catch (const std::exception& error) {
+             if (detail) *detail = error.what();
+             return ErrorCode::INVALID_PARAMS;
+@@ -337,8 +404,12 @@ ErrorCode ApplyVSegmentStateEntry(
+     std::unordered_map<std::string, PartitionVSegmentSnapshot>& states,
+     std::string* detail) {
+     VSegmentOpLogRecord record;
++    std::string json;
++    if (!DecodeVSegmentPayload(entry.payload, &json, detail)) {
++        return ErrorCode::INVALID_PARAMS;
++    }
+     try {
+-        struct_json::from_json(record, entry.payload);
++        struct_json::from_json(record, json);
+     } catch (const std::exception& error) {
+         if (detail) *detail = error.what();
+         return ErrorCode::INVALID_PARAMS;
+diff --git a/mooncake-store/tests/ha/oplog/ordered_oplog_writer_test.cpp b/mooncake-store/tests/ha/oplog/ordered_oplog_writer_test.cpp
+index 135a108..c241b45 100644
+--- a/mooncake-store/tests/ha/oplog/ordered_oplog_writer_test.cpp
++++ b/mooncake-store/tests/ha/oplog/ordered_oplog_writer_test.cpp
+@@ -190,6 +190,44 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitAssignsContiguousSequences) {
+     EXPECT_EQ(3u, p3->sequence_id());
+ }
+ 
++TEST(OrderedOpLogWriterBatchingTest, EncodedByteBudgetSealsEarly) {
++    FakeBatchWriter storage;
++    OrderedOpLogWriter writer(
++        OrderedOpLogWriterConfig{.max_entries_per_batch = 8,
++                                 .max_batch_bytes = 1000},
++        [&](const OpLogBatchRecord& batch,
++            const DurablePrefix& expected_prefix) {
++            return storage.Write(batch, expected_prefix);
++        });
++    storage.BlockWrites();
++    auto first = writer.Reserve();
++    ASSERT_TRUE(first.has_value());
++    ASSERT_TRUE(writer
++                    .Commit(std::move(*first),
++                            MakeEntry("k1", std::string(600, 'p')),
++                            [](const OpLogEntry&) {})
++                    .has_value());
++    ASSERT_TRUE(storage.WaitForBlockedWrite());
++    for (int i = 2; i <= 3; ++i) {
++        auto slot = writer.Reserve();
++        ASSERT_TRUE(slot.has_value());
++        ASSERT_TRUE(writer
++                        .Commit(std::move(*slot),
++                                MakeEntry("k" + std::to_string(i),
++                                          std::string(600, 'p')),
++                                [](const OpLogEntry&) {})
++                        .has_value());
++    }
++    storage.UnblockWrites();
++    ASSERT_TRUE(storage.WaitForWrites(3, std::chrono::seconds(2)));
++    const auto batches = storage.Batches();
++    ASSERT_EQ(batches.size(), 3u);
++    for (const auto& batch : batches) {
++        EXPECT_EQ(batch.entries.size(), 1u);
++    }
++    writer.Stop();
++}
++
+ #ifdef MOONCAKE_ENABLE_OPLOG_PERF_METRICS
+ TEST(OrderedOpLogWriterMetricTest, RecordsDurabilityQueuesAndRetry) {
+     FakeBatchWriter storage;
+diff --git a/mooncake-store/tests/vsegment_test.cpp b/mooncake-store/tests/vsegment_test.cpp
+index df59e11..e4fb68b 100644
+--- a/mooncake-store/tests/vsegment_test.cpp
++++ b/mooncake-store/tests/vsegment_test.cpp
+@@ -29,6 +29,7 @@
+ #include <future>
+ #include <limits>
+ #include <map>
++#include <mutex>
+ #include <optional>
+ #include <random>
+ #include <set>
+@@ -2168,6 +2169,58 @@ TEST(VSegmentHaTest, InitialCheckpointAndDeltaUseTheSameReplayPath) {
+     EXPECT_EQ(states.at("partition-1").route_epoch, 4u);
+ }
+ 
++TEST(VSegmentHaTest, CompressedFullStateReplaysThroughBothEntryPoints) {
++    std::mutex captured_mutex;
++    std::vector<OpLogEntry> captured;
++    OrderedOpLogWriter writer(
++        OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
++        [&](const OpLogBatchRecord& batch, const DurablePrefix&) {
++            std::lock_guard<std::mutex> lock(captured_mutex);
++            for (const auto& entry : batch.entries) captured.push_back(entry);
++            return ErrorCode::OK;
++        });
++    writer.Start();
++    OrderedOpLogVSegmentCommitter committer(&writer);
++    PartitionVSegmentSnapshot state;
++    state.partition_id = "partition-1";
++    state.config_generation = 1;
++    state.route_epoch = 1;
++    state.metadata_revision = 1;
++    for (int i = 0; i < 2048; ++i) {
++        state.operation_vsegments.emplace("operation-" + std::to_string(i),
++                                          "vsegment-" + std::to_string(i % 16));
++    }
++    ASSERT_EQ(committer.Commit(state, "recovery_reconcile", nullptr),
++              ErrorCode::OK);
++    writer.Stop();
++    ASSERT_EQ(captured.size(), 1u);
++    const auto& entry = captured.front();
++    // New records are zstd frames; legacy records stay plain JSON.
++    ASSERT_GE(entry.payload.size(), 4u);
++    EXPECT_EQ(static_cast<unsigned char>(entry.payload[0]), 0x28);
++    EXPECT_EQ(static_cast<unsigned char>(entry.payload[1]), 0xB5);
++    EXPECT_EQ(static_cast<unsigned char>(entry.payload[2]), 0x2F);
++    EXPECT_EQ(static_cast<unsigned char>(entry.payload[3]), 0xFD);
++    EXPECT_LT(entry.payload.size(), 768 * 1024);
++
++    PartitionVSegmentSnapshot base;
++    base.partition_id = state.partition_id;
++    PartitionVSegmentSnapshot recovered;
++    std::string detail;
++    ASSERT_EQ(ReplayVSegmentState(base, {entry}, &recovered, &detail),
++              ErrorCode::OK)
++        << detail;
++    EXPECT_EQ(recovered.operation_vsegments.size(),
++              state.operation_vsegments.size());
++    EXPECT_EQ(recovered.metadata_revision, state.metadata_revision);
++
++    std::unordered_map<std::string, PartitionVSegmentSnapshot> states;
++    ASSERT_EQ(ApplyVSegmentStateEntry(entry, states, &detail), ErrorCode::OK)
++        << detail;
++    EXPECT_EQ(states.at(state.partition_id).operation_vsegments.size(),
++              state.operation_vsegments.size());
++}
++
+ // These regressions use an in-process storage callback, not an etcd server.
+ TEST(VSegmentHaTest, DurableWaitDoesNotDependOnCallbackProgress) {
+     OrderedOpLogWriter writer(OrderedOpLogWriterConfig{},
