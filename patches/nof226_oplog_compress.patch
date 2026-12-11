@@ -44,7 +44,7 @@ index 6ad1ef0..1edbf32 100644
          for (size_t i = 0; i < count; ++i) {
              ready_entries.push_back(std::move(committed_entries.front()));
 diff --git a/mooncake-store/src/vsegment/vsegment_ha.cpp b/mooncake-store/src/vsegment/vsegment_ha.cpp
-index 0634ff6..60897c2 100644
+index 0634ff6..5d87bb0 100644
 --- a/mooncake-store/src/vsegment/vsegment_ha.cpp
 +++ b/mooncake-store/src/vsegment/vsegment_ha.cpp
 @@ -1,15 +1,50 @@
@@ -98,7 +98,7 @@ index 0634ff6..60897c2 100644
  bool SameState(const VSegmentStateSnapshot& left,
                 const VSegmentStateSnapshot& right) {
      // 写路径加速：结构化字段比较（各 struct 已提供 operator==），替代原先
-@@ -141,10 +176,38 @@ ErrorCode OrderedOpLogVSegmentCommitter::CommitDeferred(
+@@ -141,10 +176,45 @@ ErrorCode OrderedOpLogVSegmentCommitter::CommitDeferred(
      pt_serialize.Start();
      std::string payload;
      struct_json::to_json(record, payload);
@@ -112,6 +112,13 @@ index 0634ff6..60897c2 100644
 +        return ErrorCode::INVALID_PARAMS;
 +    }
 +    if (encoded.size() > kVSegmentStatePayloadLimit) {
++        LOG(WARNING) << "vsegment_state_payload_oversize partition_id="
++                     << state.partition_id << " revision="
++                     << state.metadata_revision
++                     << " operations=" << state.operation_vsegments.size()
++                     << " json_bytes=" << payload.size()
++                     << " compressed_bytes=" << encoded.size()
++                     << " limit=" << kVSegmentStatePayloadLimit;
 +        if (detail)
 +            *detail = "vsegment state payload too large: json=" +
 +                      std::to_string(payload.size()) +
@@ -138,7 +145,7 @@ index 0634ff6..60897c2 100644
      entry.checksum = ComputeOpLogChecksum(entry.payload);
      std::string validation_detail;
      if (!ValidateOpLogEntrySize(entry, &validation_detail)) {
-@@ -292,8 +355,12 @@ ErrorCode ReplayVSegmentState(
+@@ -292,8 +362,12 @@ ErrorCode ReplayVSegmentState(
              return ErrorCode::CHECKSUM_MISMATCH;
          }
          VSegmentOpLogRecord record;
@@ -152,7 +159,7 @@ index 0634ff6..60897c2 100644
          } catch (const std::exception& error) {
              if (detail) *detail = error.what();
              return ErrorCode::INVALID_PARAMS;
-@@ -337,8 +404,12 @@ ErrorCode ApplyVSegmentStateEntry(
+@@ -337,8 +411,12 @@ ErrorCode ApplyVSegmentStateEntry(
      std::unordered_map<std::string, PartitionVSegmentSnapshot>& states,
      std::string* detail) {
      VSegmentOpLogRecord record;
