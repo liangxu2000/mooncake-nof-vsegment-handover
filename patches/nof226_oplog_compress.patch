@@ -13,10 +13,10 @@ index e7fce87..ff6fea4 100644
  };
  
 diff --git a/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp b/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
-index 6ad1ef0..3b505e3 100644
+index 6ad1ef0..1edbf32 100644
 --- a/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
 +++ b/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
-@@ -50,8 +50,22 @@ struct OrderedOpLogWriter::Impl {
+@@ -50,8 +50,25 @@ struct OrderedOpLogWriter::Impl {
          if (batch_busy || committed_entries.empty()) {
              return;
          }
@@ -33,6 +33,9 @@ index 6ad1ef0..3b505e3 100644
 +            const size_t entry_bytes =
 +                4 * ((entry.payload.size() + 2) / 3) +
 +                entry.tenant_id.size() + entry.object_key.size() + 64;
++            // Always seal at least one entry: a single record may legitimately
++            // exceed the budget (it is still bounded by the per-entry payload
++            // cap), and refusing to seal would stall the writer.
 +            if (count > 0 && encoded_bytes + entry_bytes > config.max_batch_bytes)
 +                break;
 +            encoded_bytes += entry_bytes;
@@ -164,10 +167,10 @@ index 0634ff6..60897c2 100644
          if (detail) *detail = error.what();
          return ErrorCode::INVALID_PARAMS;
 diff --git a/mooncake-store/tests/ha/oplog/ordered_oplog_writer_test.cpp b/mooncake-store/tests/ha/oplog/ordered_oplog_writer_test.cpp
-index 135a108..c241b45 100644
+index 135a108..970180b 100644
 --- a/mooncake-store/tests/ha/oplog/ordered_oplog_writer_test.cpp
 +++ b/mooncake-store/tests/ha/oplog/ordered_oplog_writer_test.cpp
-@@ -190,6 +190,44 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitAssignsContiguousSequences) {
+@@ -190,6 +190,45 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitAssignsContiguousSequences) {
      EXPECT_EQ(3u, p3->sequence_id());
  }
  
@@ -180,6 +183,7 @@ index 135a108..c241b45 100644
 +            const DurablePrefix& expected_prefix) {
 +            return storage.Write(batch, expected_prefix);
 +        });
++    writer.Start();
 +    storage.BlockWrites();
 +    auto first = writer.Reserve();
 +    ASSERT_TRUE(first.has_value());
