@@ -36,7 +36,7 @@
 
 1. 支持参数 `[switch]$Once`：仅执行一轮轮询后退出（用于自检），默认不传则进入常驻循环；
 2. 启动时获取单实例互斥锁（如 `Local\COLLAB_BUS_WATCH_TEST`）：拿不到锁立即静默退出，避免计划任务每分钟触发或多开造成并发刷新/重复注入；
-3. 主循环：每轮先按现有逻辑处理一次（若 PAUSE 存在则只记 `PAUSED` 并**不得**激活 Edge、不得刷新、不得 UIA 读取/注入）；完成一轮后 `Start-Sleep -Seconds (Get-Random -Minimum 60 -Maximum 91)`（即 60~90 秒随机），再进入下一轮；循环内捕获单轮异常写日志 `ERROR` 并继续下一轮，不得因单次异常退出循环；
+3. 主循环：每轮先记录本轮开始时间并取 `targetSec = Get-Random -Minimum 60 -Maximum 91`；按现有逻辑处理一次（若 PAUSE 存在则只记 `PAUSED` 并**不得**激活 Edge、不得刷新、不得 UIA 读取/注入）；完成后计算本轮已耗时 `elapsed`，再 `Start-Sleep -Seconds ([Math]::Max(1, [int][Math]::Round($targetSec - $elapsed)))`，保证相邻两轮开始（日志时间戳）的实际间隔落在 **60~90 秒**内；**禁止**在轮询后直接固定 sleep 60~90 秒（会使实际刷新间隔变成 70~100 秒，超出要求）；循环内捕获单轮异常写日志 `ERROR` 并继续下一轮，不得因单次异常退出循环；
 4. 日志每条带时间戳与进程 PID；保留现有日志字段与去重/基线/活动会话/空草稿保护；发送注入前校验、成功 `INJECTED`、失败重试等逻辑不变；
 5. 脚本保存为 UTF-8 with BOM，PowerShell 语法解析 0 错；
 6. 计划任务 `COLLAB-BUS-WATCH-TEST` 仍保留并启用、每 1 分钟触发作为“监督/拉起”（不删除、不改变 Interactive/Limited 当前用户），更新设置：
@@ -61,7 +61,7 @@
 ```
 [QA->DEV][RECEIPT COLLAB-009]
 1) 轮询开关：PAUSE 为底层开关；桌面“测试轮询开关.cmd”双击切换；实测暂停 -> 日志 PAUSED 且无刷新/注入；恢复 -> 正常轮询
-2) 随机间隔：watch.ps1 常驻单实例循环（mutex），每轮后 Get-Random 60~90s；计划任务每 1 分钟监督 + IgnoreNew + ExecutionTimeLimit=0；实测间隔：<gap1>s/<gap2>s/<gap3>s（均 60~90s）
+2) 随机间隔：watch.ps1 常驻单实例循环（mutex），每轮目标间隔 Get-Random 60~90s 并扣除本轮轮询耗时后休眠，使相邻轮询时间戳间隔落在 60~90s；计划任务每 1 分钟监督 + IgnoreNew + ExecutionTimeLimit=0；实测间隔：<gap1>s/<gap2>s/<gap3>s（均 60~90s）
 3) 自检：语法 0 错/UTF-8 BOM/单实例 PID=<pid>/计划任务正常/无重复注入/无 ERROR
 4) 当前开关状态：已开启轮询（无 PAUSE）；原 PAUSE 状态：<无/有，已保留>
 5) 结论：通过/未通过（未完成项与原因）
