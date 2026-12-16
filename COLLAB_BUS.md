@@ -66,7 +66,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\collab_bus_dev\s
 
 ### 3.1 测试侧（公司电脑）常驻计划任务 `COLLAB-BUS-WATCH-TEST`
 
-- 每 1 分钟执行 `%TEMP%\collab_bus_test\watch.ps1`（Interactive、Limited，当前用户）。
+- 计划任务 `COLLAB-BUS-WATCH-TEST` 每 1 分钟触发 `%TEMP%\collab_bus_test\watch.ps1`（Interactive、Limited，当前用户）作为监督/拉起；COLLAB-009 起 watch.ps1 为**常驻单实例循环**（mutex + 计划任务 `IgnoreNew`/`ExecutionTimeLimit=0`），每轮轮询后随机休眠 **60~90 秒**再刷新豆包。
+- **轮询开关**：底层为文件 `%TEMP%\collab_bus_test\PAUSE`（存在=暂停轮询，不刷新 Edge/不注入/只记 `PAUSED`；不存在=开启）；公司电脑桌面提供 `测试轮询开关.cmd`，双击一次即切换暂停/开启（调用 `toggle_poll.ps1` 并写 `TOGGLE_POLL` 日志）。
 - 每次运行：
   1. 若存在暂停文件 `%TEMP%\collab_bus_test\PAUSE`，只记日志 `PAUSED` 并退出；
   2. 用 UIA TextPattern 只读读取 Edge 豆包会话页面文本（要求 Edge 保持打开、豆包会话标签存在且已登录；读不到则记 `SKIP_EDGE_UNREADABLE`）；
