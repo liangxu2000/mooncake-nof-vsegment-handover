@@ -83,8 +83,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\collab_bus_dev\s
 
 ### 3.2 开发侧（外部电脑）常驻计划任务 `COLLAB-BUS-WATCH-DEV`
 
-- 脚本目录 `%TEMP%\collab_bus_dev\`（`watch.ps1`/`state.json`/`watch.log`），每 1 分钟执行，Interactive、Limited、当前用户；`watch.ps1` 保存为 **UTF-8 with BOM**。
-- 与测试侧对称：发现新的 `[QA->DEV][RECEIPT <TASK-ID>]`（按独立行的精确标记解析，`state.json` 按 TASK-ID 去重，忽略历史/AI 回复引用）；**无空闲门控**；暂停文件 `%TEMP%\collab_bus_dev\PAUSE`；不自动切换会话。
+- 脚本目录 `%TEMP%\collab_bus_dev\`（`watch.ps1`/`state.json`/`watch.log`），计划任务 `COLLAB-BUS-WATCH-DEV` 每 1 分钟触发作为监督/拉起，Interactive、Limited、当前用户；`watch.ps1` 保存为 **UTF-8 with BOM**。
+- 与测试侧对称：`watch.ps1` 为**常驻单实例循环**（mutex `Local\COLLAB_BUS_WATCH_DEV`、计划任务 `MultipleInstances=IgnoreNew`、`ExecutionTimeLimit=0`），每轮轮询后 `Get-Random 60~90` 秒随机休眠再刷新豆包；日志每条带 `[PID]` 时间戳；支持 `-Once` 单轮自检。
+- **轮询开关**：底层 `%TEMP%\collab_bus_dev\PAUSE`（存在=暂停轮询，只记 `PAUSED`，不激活/不刷新 Edge、不注入；不存在=开启）；外部电脑桌面 `开发轮询开关.cmd` 双击切换（调用 `%TEMP%\collab_bus_dev\toggle_poll.ps1` 并写 `TOGGLE_POLL` 日志）。
+- 发现新的 `[QA->DEV][RECEIPT <TASK-ID>]`（按独立行的精确标记解析，`state.json` 按 TASK-ID 去重，忽略历史/AI 回复引用）；**无空闲门控**；不自动切换会话。
 - **活动会话判据**：外部电脑 Trae CN 3.4.27 的 Electron UIA 内容树未暴露（仅原生窗口壳），改用主窗口标题（`GetWindowText`，即当前活动会话名）判定：标题去除首尾空白后必须以 `dev agent` 开头，否则记 `SKIP_WRONG_CONV active=[<title>]` 并保留未处理、下轮重试；`全自动链路搭建` 不匹配。
 - **输入框校验与注入**：最大化并置前 Trae，点击聊天输入区（窗口矩形比例约 x=0.62w, y=0.80h）；用剪贴板哨兵 + Ctrl+A/Ctrl+C 探测草稿，非空记 `SKIP_DRAFT_NOT_EMPTY`；置入提示文本后 Ctrl+V，再 Ctrl+A/Ctrl+C 读回比对确认一致，校验前台/标题仍为 `dev agent` 后 Enter 一次；发送后探测输入区已清空。注入文本：
 ```
