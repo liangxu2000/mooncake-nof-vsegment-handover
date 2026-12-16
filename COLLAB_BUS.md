@@ -74,9 +74,16 @@
 
 ### 3.2 开发侧（外部电脑）常驻计划任务 `COLLAB-BUS-WATCH-DEV`
 
-- 与测试侧对称：每 1 分钟读取豆包 UIA 文本，发现新的 `[QA->DEV][RECEIPT <TASK-ID>]`；**无空闲门控**（同样不保留 `GetLastInputInfo`/`SKIP_BUSY`）；暂停文件 `%TEMP%\collab_bus_dev\PAUSE`；校验 Trae 活动会话为 `dev agent`（否则 `SKIP_WRONG_CONV`，不自动切换）；校验输入框为空；向 `dev agent` 注入提示，让其读 `COLLAB_BUS.md`、读取豆包最新回执并继续按仓库 HANDOVER/任务书推进；按 TASK-ID/回执原文去重，忽略 `[QA->DEV][RECEIPT ...]` 在历史消息/AI 回复中的引用（按 id 或精确计数状态处理）。
-- **外部电脑豆包页面刷新**：跨设备新消息需刷新页面才可见；普通 F5/点击刷新可能白屏，读取前执行 **Ctrl+F5 硬刷新并等待约 8 秒**，再用 UIA 读文档文本；读不到或内容未更新则下轮重试，禁止向错误页面注入。
-- 开发侧 watcher 安装后在真实无人值守阶段启用；`全自动链路搭建` 临时对话不参与。
+- 脚本目录 `%TEMP%\collab_bus_dev\`（`watch.ps1`/`state.json`/`watch.log`），每 1 分钟执行，Interactive、Limited、当前用户；`watch.ps1` 保存为 **UTF-8 with BOM**。
+- 与测试侧对称：发现新的 `[QA->DEV][RECEIPT <TASK-ID>]`（按独立行的精确标记解析，`state.json` 按 TASK-ID 去重，忽略历史/AI 回复引用）；**无空闲门控**；暂停文件 `%TEMP%\collab_bus_dev\PAUSE`；不自动切换会话。
+- **活动会话判据**：外部电脑 Trae CN 3.4.27 的 Electron UIA 内容树未暴露（仅原生窗口壳），改用主窗口标题（`GetWindowText`，即当前活动会话名）判定：标题去除首尾空白后必须以 `dev agent` 开头，否则记 `SKIP_WRONG_CONV active=[<title>]` 并保留未处理、下轮重试；`全自动链路搭建` 不匹配。
+- **输入框校验与注入**：最大化并置前 Trae，点击聊天输入区（窗口矩形比例约 x=0.62w, y=0.80h）；用剪贴板哨兵 + Ctrl+A/Ctrl+C 探测草稿，非空记 `SKIP_DRAFT_NOT_EMPTY`；置入提示文本后 Ctrl+V，再 Ctrl+A/Ctrl+C 读回比对确认一致，校验前台/标题仍为 `dev agent` 后 Enter 一次；发送后探测输入区已清空。注入文本：
+```
+[QA->DEV][RECEIPT <TASK-ID>] 新回执已由豆包总线自动注入。
+请先 git pull，阅读 COLLAB_BUS.md 与 taskbooks/<TASK-ID>.md（若存在）及仓库 HANDOVER/任务书，按 COLLAB_BUS.md 的协议处理最新回执（首行 [QA->DEV][RECEIPT <TASK-ID>]）并继续推进后续任务。
+```
+- **外部电脑豆包页面刷新**：跨设备新消息需刷新页面才可见；普通 F5/点击刷新可能白屏，读取前将 Edge 置前执行 **Ctrl+F5 硬刷新并等待约 9 秒**（不足重试），再用 UIA TextPattern 读文档文本；读不到记 `SKIP_EDGE_UNREADABLE` 并下轮重试；轮询结束恢复原前台窗口/最小化状态。
+- 基线：首次运行记录已有回执 TASK-ID（含 `COLLAB-006`/`COLLAB-007`）为已处理，不触发注入；开发侧 watcher 安装后在真实无人值守阶段启用；`全自动链路搭建` 临时对话不参与。
 
 ## 4. 交接与验证步骤
 
