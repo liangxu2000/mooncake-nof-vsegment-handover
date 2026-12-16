@@ -1,0 +1,486 @@
+﻿diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
+index 77b45b7..7afeb04 100644
+--- a/mooncake-store/include/master_service.h
++++ b/mooncake-store/include/master_service.h
+@@ -266,6 +266,10 @@ class MasterService {
+     // vsegments).
+     std::vector<VSegmentLayoutEntry> BuildVSegmentLayoutTable(
+         const std::vector<std::pair<std::string, std::string>>& vsegments);
++    // Resolves one vsegment member to its runtime location: registered memory
++    // segment first, then mounted NoF segment (descriptor io_alignment=4096).
++    std::optional<VSegmentLayoutMember> ResolveVSegmentLayoutMember(
++        const std::string& segment_id);
+     // Attaches the runtime layout table for the vsegment replicas contained in
+     // `response`. No-op when the response has no vsegment replica or when the
+     // table cannot be resolved (best-effort; hard-C clients reject a
+diff --git a/mooncake-store/include/rpc_types.h b/mooncake-store/include/rpc_types.h
+index cf2a7ab..2e500d7 100644
+--- a/mooncake-store/include/rpc_types.h
++++ b/mooncake-store/include/rpc_types.h
+@@ -62,6 +62,11 @@ struct ReplicaActionLease {
+ YLT_REFL(ReplicaActionLease, proposal_id, lease_id, action, tenant_id, key,
+          source_segment, target_segment, target_domain, version_epoch,
+          expire_at_ms_epoch, task_id);
++namespace vsegment {
++// 条带成员的数据面后端：TRANSFER_ENGINE（注册内存段）或 NOF（NoF 段）。
++enum class PSegmentBackend : uint8_t { TRANSFER_ENGINE = 0, NOF = 1 };
++}  // namespace vsegment
++
+ // Runtime-resolved location of one vsegment member. Only filled for vsegment
+ // replicas; ordinary memory/NoF/disk replicas carry their own endpoint/base in
+ // Replica::Descriptor.
+@@ -71,9 +76,11 @@ struct VSegmentLayoutMember {
+     uint64_t length{0};
+     std::string endpoint;
+     uint64_t base_address{0};
++    vsegment::PSegmentBackend backend{vsegment::PSegmentBackend::TRANSFER_ENGINE};
++    uint64_t io_alignment{1};
+ };
+ YLT_REFL(VSegmentLayoutMember, segment_id, base_offset, length, endpoint,
+-         base_address);
++         base_address, backend, io_alignment);
+ 
+ // Deduplicated per-vsegment layout carried alongside replica descriptors.
+ // The layout is immutable; endpoint/base are runtime values resolved by the
+diff --git a/mooncake-store/include/vsegment/vsegment_manager.h b/mooncake-store/include/vsegment/vsegment_manager.h
+index 3f4e3cc..476d9d7 100644
+--- a/mooncake-store/include/vsegment/vsegment_manager.h
++++ b/mooncake-store/include/vsegment/vsegment_manager.h
+@@ -135,6 +135,9 @@ struct VSegmentManagerStats {
+     // Logical capacity (and free bytes) of created, non-retired VSegments.
+     uint64_t logical_capacity_bytes{0};
+     uint64_t logical_free_bytes{0};
++    // NoF-medium logical usage (logical_capacity - free_bytes of non-retired
++    // vsegments whose profile required_medium is NoF).
++    uint64_t nof_logical_used_bytes{0};
+     // Bytes held by in-flight PutStart reservations (part of allocated).
+     uint64_t reserved_bytes{0};
+     size_t preparing{0};
+diff --git a/mooncake-store/include/vsegment/vsegment_metrics.h b/mooncake-store/include/vsegment/vsegment_metrics.h
+index 9a02f42..bf6cf8f 100644
+--- a/mooncake-store/include/vsegment/vsegment_metrics.h
++++ b/mooncake-store/include/vsegment/vsegment_metrics.h
+@@ -24,6 +24,7 @@ struct VSegmentGaugeValues {
+     uint64_t available_bytes{0};
+     uint64_t formed_capacity_bytes{0};
+     uint64_t formed_free_bytes{0};
++    uint64_t nof_logical_used_bytes{0};
+     uint64_t reservations{0};
+     uint64_t committed_allocations{0};
+     uint64_t pending_creations{0};
+@@ -57,6 +58,9 @@ class VSegmentMetrics {
+         return formed_capacity_bytes_.load();
+     }
+     uint64_t formed_free_bytes() const { return formed_free_bytes_.load(); }
++    uint64_t nof_logical_used_bytes() const {
++        return nof_logical_used_bytes_.load();
++    }
+     // allocated / total_capacity; 0 when no capacity is owned.
+     double used_ratio() const;
+ 
+@@ -70,6 +74,7 @@ class VSegmentMetrics {
+     std::atomic<uint64_t> available_bytes_{0};
+     std::atomic<uint64_t> formed_capacity_bytes_{0};
+     std::atomic<uint64_t> formed_free_bytes_{0};
++    std::atomic<uint64_t> nof_logical_used_bytes_{0};
+     std::atomic<uint64_t> reservations_{0};
+     std::atomic<uint64_t> committed_allocations_{0};
+     std::atomic<uint64_t> pending_creations_{0};
+diff --git a/mooncake-store/include/vsegment/vsegment_transfer.h b/mooncake-store/include/vsegment/vsegment_transfer.h
+index 07a1cc3..d40e99e 100644
+--- a/mooncake-store/include/vsegment/vsegment_transfer.h
++++ b/mooncake-store/include/vsegment/vsegment_transfer.h
+@@ -17,6 +17,8 @@ namespace mooncake::vsegment {
+ struct EndpointTransferSubRequest {
+     TransferSubRequest transfer;
+     std::string endpoint;
++    PSegmentBackend backend{PSegmentBackend::TRANSFER_ENGINE};
++    uint64_t io_alignment{1};
+ };
+ 
+ struct VSegmentTransferPlan {
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index 817fea9..705274f 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -1478,6 +1478,42 @@ void MasterService::SetVSegmentAutoPlanPolicy(
+     vsegment_auto_plan_policy_ = policy;
+ }
+ 
++std::optional<VSegmentLayoutMember> MasterService::ResolveVSegmentLayoutMember(
++    const std::string& segment_id) {
++    UUID id;
++    if (!StringToUuid(segment_id, id)) return std::nullopt;
++
++    // 注册内存段（原有路径）。
++    std::vector<std::string> endpoints;
++    std::vector<uint64_t> bases;
++    if (segment_manager_.GetSegmentLocations({id}, &endpoints, &bases)) {
++        VSegmentLayoutMember member;
++        member.segment_id = segment_id;
++        member.endpoint = std::move(endpoints.front());
++        member.base_address = bases.front();
++        return member;
++    }
++
++    // NoF 段：按已挂载的运行时记录解析 endpoint/base；对齐取 descriptor
++    // 上报的固定值 4096（NOF-246/247 决策，NoF 段不参与非对齐条带）。
++    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
++    nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
++    for (const auto& snapshot : mounted_segments) {
++        if (snapshot.segment_id != id || snapshot.status != SegmentStatus::OK)
++            continue;
++        const auto& segment = snapshot.segment;
++        if (segment.te_endpoint.empty()) return std::nullopt;
++        VSegmentLayoutMember member;
++        member.segment_id = segment_id;
++        member.endpoint = segment.te_endpoint;
++        member.base_address = static_cast<uint64_t>(segment.base);
++        member.backend = vsegment::PSegmentBackend::NOF;
++        member.io_alignment = 4096;
++        return member;
++    }
++    return std::nullopt;
++}
++
+ std::vector<VSegmentLayoutEntry> MasterService::BuildVSegmentLayoutTable(
+     const std::vector<std::pair<std::string, std::string>>& vsegments) {
+     std::vector<VSegmentLayoutEntry> result;
+@@ -1504,25 +1540,6 @@ std::vector<VSegmentLayoutEntry> MasterService::BuildVSegmentLayoutTable(
+             ErrorCode::OK) {
+             continue;
+         }
+-        std::vector<UUID> member_ids;
+-        member_ids.reserve(view.members.size());
+-        bool ids_ok = true;
+-        for (const auto& member : view.members) {
+-            UUID id;
+-            if (!StringToUuid(member.segment_id, id)) {
+-                ids_ok = false;
+-                break;
+-            }
+-            member_ids.push_back(id);
+-        }
+-        if (!ids_ok) continue;
+-
+-        std::vector<std::string> endpoints;
+-        std::vector<uint64_t> bases;
+-        if (!segment_manager_.GetSegmentLocations(member_ids, &endpoints,
+-                                                  &bases)) {
+-            continue;
+-        }
+         VSegmentLayoutEntry entry;
+         entry.vsegment_id = view.vsegment_id;
+         entry.partition_id = view.partition_id;
+@@ -1531,11 +1548,14 @@ std::vector<VSegmentLayoutEntry> MasterService::BuildVSegmentLayoutTable(
+         entry.mapping_algorithm = static_cast<uint32_t>(view.mapping_algorithm);
+         entry.checksum = view.checksum;
+         entry.members.reserve(view.members.size());
+-        for (size_t i = 0; i < view.members.size(); ++i) {
+-            entry.members.push_back(
+-                {view.members[i].segment_id, view.members[i].base_offset,
+-                 view.members[i].length, endpoints[i], bases[i]});
+-        }
++        for (const auto& extent : view.members) {
++            auto member = ResolveVSegmentLayoutMember(extent.segment_id);
++            if (!member) break;
++            member->base_offset = extent.base_offset;
++            member->length = extent.length;
++            entry.members.push_back(std::move(*member));
++        }
++        if (entry.members.size() != view.members.size()) continue;
+         {
+             std::lock_guard<std::mutex> lock(vsegment_layout_cache_mutex_);
+             vsegment_layout_cache_[vsegment_id] = entry;
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index f0c00ec..7c2fc6e 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -2169,10 +2169,99 @@ static bool OpenTransferSegment(TransferEngine& engine,
+     return *out != static_cast<uint64_t>(ERR_INVALID_ARGUMENT);
+ }
+ 
++namespace {
++
++// Aggregates the per-psegment NoF transfers of one vsegment request (one
++// child TransferFuture per stripe piece). All children are submitted before
++// returning; completion waits for every child and reports the first non-OK
++// error.
++class VSegmentNoFOperationState final : public OperationState {
++   public:
++    std::vector<TransferFuture> children;
++    bool submission_failed{false};
++
++    bool is_completed() override {
++        for (const auto& child : children) {
++            if (!child.isReady()) return false;
++        }
++        wait_for_completion();
++        return true;
++    }
++
++    void wait_for_completion() override {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (result_) return;
++        auto error =
++            submission_failed ? ErrorCode::INVALID_PARAMS : ErrorCode::OK;
++        for (auto& child : children) {
++            const auto child_error = child.get();
++            if (child_error != ErrorCode::OK) error = child_error;
++        }
++        result_ = error;
++    }
++
++    TransferStrategy get_strategy() const override {
++        return TransferStrategy::SPDK_NVMF;
++    }
++};
++
++}  // namespace
++
+ std::optional<TransferFuture> TransferSubmitter::submitVSegment(
+     const vsegment::VSegmentTransferPlan& plan,
+     TransferRequest::OpCode op_code) {
+     if (!plan || plan.requests.empty()) return std::nullopt;
++    const bool has_nof = std::any_of(
++        plan.requests.begin(), plan.requests.end(), [](const auto& request) {
++            return request.backend == vsegment::PSegmentBackend::NOF;
++        });
++    if (has_nof) {
++#ifdef USE_NOF
++        // No mixed backend plans: validate before starting any I/O.
++        if (std::any_of(plan.requests.begin(), plan.requests.end(),
++                        [](const auto& request) {
++                            return request.backend !=
++                                   vsegment::PSegmentBackend::NOF;
++                        })) {
++            LOG(ERROR) << "Mixed NoF/memory vsegment layout is unsupported";
++            return std::nullopt;
++        }
++        auto state = std::make_shared<VSegmentNoFOperationState>();
++        uint64_t bytes = 0;
++        for (const auto& request : plan.requests) {
++            const uint64_t end =
++                request.transfer.physical_offset + request.transfer.length;
++            if (end < request.transfer.physical_offset) {
++                state->submission_failed = true;
++                break;
++            }
++            AllocatedBuffer::Descriptor handle{};
++            handle.transport_endpoint_ = request.endpoint;
++            handle.buffer_address_ = request.transfer.physical_offset;
++            handle.size_ = end;
++            auto child = submitNofOperation(
++                handle,
++                reinterpret_cast<void*>(request.transfer.client_address),
++                request.transfer.length, op_code);
++            if (!child) {
++                state->submission_failed = true;
++                break;
++            }
++            state->children.push_back(std::move(*child));
++            bytes += request.transfer.length;
++        }
++        auto future = std::optional<TransferFuture>(TransferFuture(state));
++        if (future && !state->submission_failed) {
++            std::vector<Slice> metric_slices{{nullptr, bytes}};
++            updateTransferMetrics(metric_slices, op_code);
++        }
++        return future;
++#else
++        LOG(ERROR) << "NoF vsegment transfer requested while USE_NOF is "
++                      "disabled";
++        return std::nullopt;
++#endif
++    }
+     std::vector<TransferRequest> requests;
+     requests.reserve(plan.requests.size());
+     uint64_t bytes = 0;
+diff --git a/mooncake-store/src/vsegment/vsegment_manager.cpp b/mooncake-store/src/vsegment/vsegment_manager.cpp
+index ef6b04e..413f27f 100644
+--- a/mooncake-store/src/vsegment/vsegment_manager.cpp
++++ b/mooncake-store/src/vsegment/vsegment_manager.cpp
+@@ -16,6 +16,13 @@
+ namespace mooncake::vsegment {
+ namespace {
+ 
++bool IsNoFMedium(const std::string& medium) {
++    if (medium.size() != 3) return false;
++    return (medium[0] == 'n' || medium[0] == 'N') &&
++           (medium[1] == 'o' || medium[1] == 'O') &&
++           (medium[2] == 'f' || medium[2] == 'F');
++}
++
+ VSegmentAllocationResult ManagerError(ErrorCode error, std::string detail) {
+     VSegmentAllocationResult result;
+     result.error = error;
+@@ -176,6 +183,16 @@ VSegmentPutStartResult VSegmentManager::StartPut(
+         return {ErrorCode::INVALID_PARAMS, operation_id, {},
+                 "invalid PutStart operation, length, or profile"};
+ 
++    {
++        const auto found_profile = profiles_.find(profile_name);
++        const auto& profile = found_profile->second;
++        if (IsNoFMedium(profile.required_medium) &&
++            (profile.io_alignment == 0 ||
++             length % profile.io_alignment != 0))
++            return {ErrorCode::INVALID_PARAMS, operation_id, {},
++                    "NoF object length must satisfy profile io_alignment"};
++    }
++
+     for (int pass = 0; pass < 2; ++pass) {
+         std::shared_ptr<VSegmentDeferredCommitHandle> fence;
+         bool allocated = false;
+@@ -579,6 +596,14 @@ ReservationResult VSegmentManager::ReservePut(
+             managed->second.lifecycle != Lifecycle::ACTIVE)
+             return ReservationError(ErrorCode::SEGMENT_NOT_FOUND,
+                                     "vsegment not found or not active");
++        const auto profile = profiles_.find(managed->second.profile_name);
++        if (profile != profiles_.end() &&
++            IsNoFMedium(profile->second.required_medium) &&
++            (length == 0 || profile->second.io_alignment == 0 ||
++             length % profile->second.io_alignment != 0))
++            return ReservationError(
++                ErrorCode::INVALID_PARAMS,
++                "object length must satisfy profile io_alignment");
+         auto existing = operation_vsegments_.find(operation_id);
+         if (existing != operation_vsegments_.end() &&
+             existing->second != vsegment_id)
+@@ -1301,9 +1326,15 @@ VSegmentManagerStats VSegmentManager::Stats() const {
+             // (TransitionLifecycle); counting it would double-count capacity
+             // reused by a new vsegment.
+             if (managed.lifecycle == Lifecycle::RETIRED) continue;
++            const auto free_bytes = managed.logical_allocator->FreeBytes();
+             stats.logical_capacity_bytes += managed.view.logical_capacity;
+-            stats.logical_free_bytes +=
+-                managed.logical_allocator->FreeBytes();
++            stats.logical_free_bytes += free_bytes;
++            const auto profile = profiles_.find(managed.profile_name);
++            if (profile != profiles_.end() &&
++                IsNoFMedium(profile->second.required_medium)) {
++                stats.nof_logical_used_bytes +=
++                    managed.view.logical_capacity - free_bytes;
++            }
+             stats.reserved_bytes += managed.logical_allocator->ReservedBytes();
+             stats.reservations +=
+                 managed.logical_allocator->ReservationCount();
+diff --git a/mooncake-store/src/vsegment/vsegment_metrics.cpp b/mooncake-store/src/vsegment/vsegment_metrics.cpp
+index 1aa442d..4f853e4 100644
+--- a/mooncake-store/src/vsegment/vsegment_metrics.cpp
++++ b/mooncake-store/src/vsegment/vsegment_metrics.cpp
+@@ -18,6 +18,7 @@ void VSegmentMetrics::SetGauges(const VSegmentGaugeValues& values) {
+     available_bytes_.store(values.available_bytes);
+     formed_capacity_bytes_.store(values.formed_capacity_bytes);
+     formed_free_bytes_.store(values.formed_free_bytes);
++    nof_logical_used_bytes_.store(values.nof_logical_used_bytes);
+     reservations_.store(values.reservations);
+     committed_allocations_.store(values.committed_allocations);
+     pending_creations_.store(values.pending_creations);
+@@ -72,6 +73,11 @@ std::string VSegmentMetrics::Serialize() const {
+         << "# TYPE mooncake_vsegment_formed_free_bytes gauge\n"
+         << "mooncake_vsegment_formed_free_bytes " << formed_free_bytes_.load()
+         << '\n'
++        << "# HELP mooncake_vsegment_nof_logical_used_bytes Logical bytes "
++           "used by NoF-medium VSegments\n"
++        << "# TYPE mooncake_vsegment_nof_logical_used_bytes gauge\n"
++        << "mooncake_vsegment_nof_logical_used_bytes "
++        << nof_logical_used_bytes_.load() << '\n'
+         << "# HELP mooncake_vsegment_reservations In-flight PutStart "
+            "reservations\n"
+         << "# TYPE mooncake_vsegment_reservations gauge\n"
+diff --git a/mooncake-store/src/vsegment/vsegment_service.cpp b/mooncake-store/src/vsegment/vsegment_service.cpp
+index 64ced6e..4956c62 100644
+--- a/mooncake-store/src/vsegment/vsegment_service.cpp
++++ b/mooncake-store/src/vsegment/vsegment_service.cpp
+@@ -127,6 +127,7 @@ void VSegmentService::RefreshMetrics(bool force) {
+         values.total_capacity_bytes += stats.capacity_bytes;
+         values.formed_capacity_bytes += stats.logical_capacity_bytes;
+         values.formed_free_bytes += stats.logical_free_bytes;
++        values.nof_logical_used_bytes += stats.nof_logical_used_bytes;
+         values.allocated_bytes += allocated;
+         values.reserved_bytes += stats.reserved_bytes;
+         // Clamp per manager before summing so one Partition cannot mask
+diff --git a/mooncake-store/src/vsegment/vsegment_transfer.cpp b/mooncake-store/src/vsegment/vsegment_transfer.cpp
+index 39175f9..5478094 100644
+--- a/mooncake-store/src/vsegment/vsegment_transfer.cpp
++++ b/mooncake-store/src/vsegment/vsegment_transfer.cpp
+@@ -51,8 +51,7 @@ VSegmentTransferPlan VSegmentTransferPlanner::Plan(
+     view.logical_capacity = it->logical_capacity;
+     view.checksum = it->checksum;
+     view.members.reserve(it->members.size());
+-    std::unordered_map<std::string, std::pair<std::string, uint64_t>>
+-        member_locations;
++    std::unordered_map<std::string, const VSegmentLayoutMember*> member_locations;
+     for (const auto& member : it->members) {
+         view.members.push_back(PSegmentExtent{member.segment_id,
+                                               member.base_offset,
+@@ -65,9 +64,7 @@ VSegmentTransferPlan VSegmentTransferPlanner::Plan(
+                           member.segment_id;
+             return plan;
+         }
+-        member_locations.emplace(member.segment_id,
+-                                 std::make_pair(member.endpoint,
+-                                                member.base_address));
++        member_locations.emplace(member.segment_id, &member);
+     }
+     std::string validation_detail;
+     if (ValidateViewStructure(view, &validation_detail) != ErrorCode::OK) {
+@@ -84,36 +81,38 @@ VSegmentTransferPlan VSegmentTransferPlanner::Plan(
+                                     /*prevalidated=*/true);
+     if (!resolved) return {resolved.error, {}, std::move(resolved.detail)};
+ 
+-    // Resolve each distinct psegment only once per Plan: the sub-request count
+-    // grows with (length / stripe_size) while distinct segments are bounded by
+-    // member_count.
+-    std::unordered_map<std::string, std::pair<std::string, uint64_t>>
+-        endpoints;
+     for (auto& request : resolved.requests) {
+-        auto [entry, inserted] = endpoints.try_emplace(request.segment_id);
+-        if (inserted) {
+-            auto found = member_locations.find(request.segment_id);
+-            if (found == member_locations.end()) {
+-                plan.error = ErrorCode::SEGMENT_NOT_FOUND;
+-                plan.detail =
+-                    "inline layout missing endpoint for " + request.segment_id;
+-                plan.requests.clear();
+-                return plan;
+-            }
+-            entry->second = found->second;
++        auto found = member_locations.find(request.segment_id);
++        if (found == member_locations.end()) {
++            plan.error = ErrorCode::SEGMENT_NOT_FOUND;
++            plan.detail =
++                "inline layout missing endpoint for " + request.segment_id;
++            plan.requests.clear();
++            return plan;
+         }
+-        const auto& [endpoint, base_address] = entry->second;
++        const auto& location = *found->second;
+         if (request.physical_offset >
+-            std::numeric_limits<uint64_t>::max() - base_address) {
++            std::numeric_limits<uint64_t>::max() - location.base_address) {
+             plan.error = ErrorCode::INVALID_PARAMS;
+             plan.detail = "psegment target address overflows";
+             plan.requests.clear();
+             return plan;
+         }
+-        request.physical_offset += base_address;
++        request.physical_offset += location.base_address;
++        if (location.backend == PSegmentBackend::NOF &&
++            (location.io_alignment == 0 ||
++             request.physical_offset % location.io_alignment != 0 ||
++             request.client_address % location.io_alignment != 0 ||
++             request.length % location.io_alignment != 0)) {
++            plan.error = ErrorCode::INVALID_PARAMS;
++            plan.detail = "unaligned NoF stripe or client slice";
++            plan.requests.clear();
++            return plan;
++        }
+         // NOTE: endpoint is shared by every sub-request of this segment, so it
+         // must be copied rather than moved.
+-        plan.requests.push_back({std::move(request), endpoint});
++        plan.requests.push_back({std::move(request), location.endpoint,
++                                 location.backend, location.io_alignment});
+     }
+     return plan;
+ }
