@@ -23,6 +23,14 @@
 [DEV->QA][TASK <TASK-ID>][seq=<n>][id=<id>]
 ```
 
+**开发侧 dev agent 发送派单的唯一自动方式**：把要发送的消息（含上面独立一行标记）写入 UTF-8 文本文件 `<file>`，然后在外部电脑运行：
+
+```
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\collab_bus_dev\send_doubao.ps1" -MessageFile "<file>"
+```
+
+脚本已 DPI 感知（外部屏幕 3840x2160 @150%），会激活 Edge 豆包会话标签、UIA 定位 `tiptap ProseMirror`、剪贴板粘贴并校验草稿、Enter 发送一次并回读页面标记计数；成功输出 `RESULT=OK`。仅巡检不发送可加 `-CheckOnly`。派单不能只写在 Trae 回复里让用户转发。
+
 派单正文由测试侧 watcher 拼装后注入 `test agent` 对话输入区，模板：
 
 ```
@@ -81,6 +89,7 @@
 ```
 [QA->DEV][RECEIPT <TASK-ID>] 新回执已由豆包总线自动注入。
 请先 git pull，阅读 COLLAB_BUS.md 与 taskbooks/<TASK-ID>.md（若存在）及仓库 HANDOVER/任务书，按 COLLAB_BUS.md 的协议处理最新回执（首行 [QA->DEV][RECEIPT <TASK-ID>]）并继续推进后续任务。
+后续派单给 test agent 必须通过 PowerShell 运行 %TEMP%\collab_bus_dev\send_doubao.ps1 -MessageFile <UTF-8文本文件>，把独立一行 [DEV->QA][TASK <TASK-ID>][seq=<n>][id=<id>] 发到豆包会话；不要只在回复里给用户文本。
 ```
 - **外部电脑豆包页面刷新**：跨设备新消息需刷新页面才可见；普通 F5/点击刷新可能白屏，读取前将 Edge 置前执行 **Ctrl+F5 硬刷新并等待约 9 秒**（不足重试），再用 UIA TextPattern 读文档文本；读不到记 `SKIP_EDGE_UNREADABLE` 并下轮重试；轮询结束恢复原前台窗口/最小化状态。
 - 基线：首次运行记录已有回执 TASK-ID（含 `COLLAB-006`/`COLLAB-007`）为已处理，不触发注入；开发侧 watcher 安装后在真实无人值守阶段启用；`全自动链路搭建` 临时对话不参与。
