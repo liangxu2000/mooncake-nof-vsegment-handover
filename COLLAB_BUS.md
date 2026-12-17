@@ -88,6 +88,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\collab_bus_dev\s
 - 与测试侧对称：`watch.ps1` 为**常驻单实例循环**（mutex `Local\COLLAB_BUS_WATCH_DEV`、计划任务 `MultipleInstances=IgnoreNew`、`ExecutionTimeLimit=0`），每轮轮询后 `Get-Random 60~90` 秒随机休眠再刷新豆包；日志每条带 `[PID]` 时间戳；支持 `-Once` 单轮自检。
 - **轮询开关**：底层 `%TEMP%\collab_bus_dev\PAUSE`（存在=暂停轮询，只记 `PAUSED`，不激活/不刷新 Edge、不注入；不存在=开启）；外部电脑桌面 `开发轮询开关.cmd` 双击切换（调用 `%TEMP%\collab_bus_dev\toggle_poll.ps1` 并写 `TOGGLE_POLL` 日志）。
 - **夜间自动静默已撤销（2026-12-17 用户要求，与测试侧对齐）**：用户改为要求轮询一直保持开启、不要自动关闭；开发侧已移除 21:00 `AUTO_PAUSE` 块并重启 watcher，恢复常开。是否暂停仅由手动双击 `开发轮询开关.cmd`（PAUSE 文件）控制。
+- **任务执行中跳过轮询（2026-12-17 用户要求，COLLAB-013，与测试侧 COLLAB-012 对齐）**：`watch.ps1` 新增 `Test-TraeBusy`；每轮在 `PAUSE` 检查之后、读取 Edge 之前先取 Trae 窗口/活动会话，若当前会话为 `dev agent` 且检测到 dev agent 正在执行任务（`ModularData\ai-agent\command-execution\*\execution.json` 有 `status=running` 且进程存活，或 `ai-agent\database.db`/`database.db-wal` 最近 25 秒内被写入），记 `SKIP_AGENT_BUSY` 并直接返回（不刷新/不读取 Edge、不注入、不抢前台）；会话空闲后自动恢复 60~90 秒轮询。备份 `watch.ps1.bak_before_collab013`。
 - 发现新的 `[QA->DEV][RECEIPT <TASK-ID>]`（按独立行的精确标记解析，`state.json` 按 TASK-ID 去重，忽略历史/AI 回复引用）；**无空闲门控**；不自动切换会话。
 - **活动会话判据**：外部电脑 Trae CN 3.4.27 的 Electron UIA 内容树未暴露（仅原生窗口壳），改用主窗口标题（`GetWindowText`，即当前活动会话名）判定：标题去除首尾空白后必须以 `dev agent` 开头，否则记 `SKIP_WRONG_CONV active=[<title>]` 并保留未处理、下轮重试；`全自动链路搭建` 不匹配。
 - **输入框校验与注入**：最大化并置前 Trae，点击聊天输入区（窗口矩形比例约 x=0.62w, y=0.80h）；用剪贴板哨兵 + Ctrl+A/Ctrl+C 探测草稿，非空记 `SKIP_DRAFT_NOT_EMPTY`；置入提示文本后 Ctrl+V，再 Ctrl+A/Ctrl+C 读回比对确认一致，校验前台/标题仍为 `dev agent` 后 Enter 一次；发送后探测输入区已清空。注入文本：
