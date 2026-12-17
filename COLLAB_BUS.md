@@ -68,7 +68,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\collab_bus_dev\s
 
 - 计划任务 `COLLAB-BUS-WATCH-TEST` 每 1 分钟触发 `%TEMP%\collab_bus_test\watch.ps1`（Interactive、Limited，当前用户）作为监督/拉起；COLLAB-009 起 watch.ps1 为**常驻单实例循环**（mutex + 计划任务 `IgnoreNew`/`ExecutionTimeLimit=0`），每轮轮询后随机休眠 **60~90 秒**再刷新豆包。
 - **轮询开关**：底层为文件 `%TEMP%\collab_bus_test\PAUSE`（存在=暂停轮询，不刷新 Edge/不注入/只记 `PAUSED`；不存在=开启）；公司电脑桌面提供 `测试轮询开关.cmd`，双击一次即切换暂停/开启（调用 `toggle_poll.ps1` 并写 `TOGGLE_POLL` 日志）。
-- **夜间自动静默（2026-12-16 用户要求，COLLAB-010）**：每轮在 PAUSE 检查之后、读取豆包之前，若当前小时 >= 21 则自动创建 `%TEMP%\collab_bus_test\PAUSE` 并记日志 `AUTO_PAUSE reason=after_21 (PAUSE created; manual toggle required to resume)` 后直接返回（不刷新 Edge/不注入/不派单）；**21:00 后一直保持暂停**（跨 00:00 不自动恢复），次日需人工双击 `测试轮询开关.cmd` 或删除 PAUSE 才恢复。自检钩子：仅当环境变量 `COLLAB_BUS_TEST_NOW_HOUR` 为 0~23 整数时用它代替 `(Get-Date).Hour`，便于离线验证 `AUTO_PAUSE`；正常运行不设置该变量。
+- **夜间自动静默已撤销（2026-12-17 用户要求，COLLAB-011）**：用户改为要求轮询一直保持开启、不要自动关闭；测试侧已移除 COLLAB-010 的 21:00 `AUTO_PAUSE` 块并保持常开（备份 `watch.ps1.bak_before_user_alwayson`），`COLLAB_BUS_TEST_NOW_HOUR=21` 自检不再产生 AUTO_PAUSE/PAUSE。是否暂停仅由手动双击 `测试轮询开关.cmd` 控制。
 - 每次运行：
   1. 若存在暂停文件 `%TEMP%\collab_bus_test\PAUSE`，只记日志 `PAUSED` 并退出；
   2. 用 UIA TextPattern 只读读取 Edge 豆包会话页面文本（要求 Edge 保持打开、豆包会话标签存在且已登录；读不到则记 `SKIP_EDGE_UNREADABLE`）；
@@ -87,7 +87,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\collab_bus_dev\s
 - 脚本目录 `%TEMP%\collab_bus_dev\`（`watch.ps1`/`state.json`/`watch.log`），计划任务 `COLLAB-BUS-WATCH-DEV` 每 1 分钟触发作为监督/拉起，Interactive、Limited、当前用户；`watch.ps1` 保存为 **UTF-8 with BOM**。
 - 与测试侧对称：`watch.ps1` 为**常驻单实例循环**（mutex `Local\COLLAB_BUS_WATCH_DEV`、计划任务 `MultipleInstances=IgnoreNew`、`ExecutionTimeLimit=0`），每轮轮询后 `Get-Random 60~90` 秒随机休眠再刷新豆包；日志每条带 `[PID]` 时间戳；支持 `-Once` 单轮自检。
 - **轮询开关**：底层 `%TEMP%\collab_bus_dev\PAUSE`（存在=暂停轮询，只记 `PAUSED`，不激活/不刷新 Edge、不注入；不存在=开启）；外部电脑桌面 `开发轮询开关.cmd` 双击切换（调用 `%TEMP%\collab_bus_dev\toggle_poll.ps1` 并写 `TOGGLE_POLL` 日志）。
-- **夜间自动静默（2026-12-16 用户要求，已实现）**：每轮在 PAUSE 检查之后、读取豆包之前，若当前小时 >= 21 则自动创建 `%TEMP%\collab_bus_dev\PAUSE` 并记日志 `AUTO_PAUSE reason=after_21 (PAUSE created; manual toggle required to resume)` 后直接返回（不激活/不刷新 Edge、不注入）；**21:00 后一直保持暂停**（跨 00:00 不自动恢复），次日需人工双击 `开发轮询开关.cmd` 或删除 PAUSE 才恢复。自检钩子：仅当环境变量 `COLLAB_BUS_TEST_NOW_HOUR` 为 0~23 整数时用它代替 `(Get-Date).Hour`；正常运行不设置该变量。
+- **夜间自动静默已撤销（2026-12-17 用户要求，与测试侧对齐）**：用户改为要求轮询一直保持开启、不要自动关闭；开发侧已移除 21:00 `AUTO_PAUSE` 块并重启 watcher，恢复常开。是否暂停仅由手动双击 `开发轮询开关.cmd`（PAUSE 文件）控制。
 - 发现新的 `[QA->DEV][RECEIPT <TASK-ID>]`（按独立行的精确标记解析，`state.json` 按 TASK-ID 去重，忽略历史/AI 回复引用）；**无空闲门控**；不自动切换会话。
 - **活动会话判据**：外部电脑 Trae CN 3.4.27 的 Electron UIA 内容树未暴露（仅原生窗口壳），改用主窗口标题（`GetWindowText`，即当前活动会话名）判定：标题去除首尾空白后必须以 `dev agent` 开头，否则记 `SKIP_WRONG_CONV active=[<title>]` 并保留未处理、下轮重试；`全自动链路搭建` 不匹配。
 - **输入框校验与注入**：最大化并置前 Trae，点击聊天输入区（窗口矩形比例约 x=0.62w, y=0.80h）；用剪贴板哨兵 + Ctrl+A/Ctrl+C 探测草稿，非空记 `SKIP_DRAFT_NOT_EMPTY`；置入提示文本后 Ctrl+V，再 Ctrl+A/Ctrl+C 读回比对确认一致，校验前台/标题仍为 `dev agent` 后 Enter 一次；发送后探测输入区已清空。注入文本：
