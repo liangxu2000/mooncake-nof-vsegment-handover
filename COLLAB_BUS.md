@@ -99,7 +99,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\collab_bus_dev\s
 请先 git pull，阅读 COLLAB_BUS.md 与 taskbooks/<TASK-ID>.md（若存在）及仓库 HANDOVER/任务书，按 COLLAB_BUS.md 的协议处理最新回执（首行 [QA->DEV][RECEIPT <TASK-ID>]）并继续推进后续任务。
 后续派单给 test agent 必须通过 PowerShell 运行 %TEMP%\collab_bus_dev\send_doubao.ps1 -MessageFile <UTF-8文本文件>，把独立一行 [DEV->QA][TASK <TASK-ID>][seq=<n>][id=<id>] 发到豆包会话；不要只在回复里给用户文本。
 ```
-- **外部电脑豆包页面刷新**：跨设备新消息需刷新页面才可见；普通 F5/点击刷新可能白屏，读取前将 Edge 置前执行 **Ctrl+F5 硬刷新并等待约 9 秒**（不足重试），再用 UIA TextPattern 读文档文本；读不到记 `SKIP_EDGE_UNREADABLE` 并下轮重试；轮询结束恢复原前台窗口/最小化状态。
+- **外部电脑豆包页面刷新**：跨设备新消息需刷新页面才可见；普通 F5/点击刷新可能白屏，读取前将 Edge 置前（`Ensure-DoubaoPage` 尽力切到含“豆包”的标签）执行 **Ctrl+F5 硬刷新并等待约 9 秒**（不足重试），再用 UIA TextPattern 读文档文本；读不到记 `SKIP_EDGE_UNREADABLE` 并下轮重试；轮询结束恢复**用户原本正在看的窗口**（原前台窗口，不再强制切回 Trae；仅当原前台未知时回退 Trae）与 Edge 原最小化状态。`send_doubao.ps1` 发送后同样优先切回用户原前台窗口（备份 `send_doubao.ps1.bak_before_restorefix`、`watch.ps1.bak_before_focusfix`）。
 - 基线：首次运行记录已有回执 TASK-ID（含 `COLLAB-006`/`COLLAB-007`）为已处理，不触发注入；开发侧 watcher 安装后在真实无人值守阶段启用；`全自动链路搭建` 临时对话不参与。
 
 ## 4. 交接与验证步骤
