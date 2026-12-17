@@ -69,6 +69,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%TEMP%\collab_bus_dev\s
 - 计划任务 `COLLAB-BUS-WATCH-TEST` 每 1 分钟触发 `%TEMP%\collab_bus_test\watch.ps1`（Interactive、Limited，当前用户）作为监督/拉起；COLLAB-009 起 watch.ps1 为**常驻单实例循环**（mutex + 计划任务 `IgnoreNew`/`ExecutionTimeLimit=0`），每轮轮询后随机休眠 **60~90 秒**再刷新豆包。
 - **轮询开关**：底层为文件 `%TEMP%\collab_bus_test\PAUSE`（存在=暂停轮询，不刷新 Edge/不注入/只记 `PAUSED`；不存在=开启）；公司电脑桌面提供 `测试轮询开关.cmd`，双击一次即切换暂停/开启（调用 `toggle_poll.ps1` 并写 `TOGGLE_POLL` 日志）。
 - **夜间自动静默已撤销（2026-12-17 用户要求，COLLAB-011）**：用户改为要求轮询一直保持开启、不要自动关闭；测试侧已移除 COLLAB-010 的 21:00 `AUTO_PAUSE` 块并保持常开（备份 `watch.ps1.bak_before_user_alwayson`），`COLLAB_BUS_TEST_NOW_HOUR=21` 自检不再产生 AUTO_PAUSE/PAUSE。是否暂停仅由手动双击 `测试轮询开关.cmd` 控制。
+- **执行任务中跳过轮询（2026-12-17 用户要求，COLLAB-012）**：测试侧 watcher 新增 `Test-TraeBusy`（UIA 检查选中 task-item 是否含“进行中”）；若活动会话为 `test agent` 且 busy=true，记 `SKIP_AGENT_BUSY` 并直接返回（不刷新/不读 Edge、不注入）；空闲后自动恢复 60~90 秒轮询（备份 `watch.ps1.bak_before_collab012`）。
+- **轮询前先刷新豆包（2026-12-17，COLLAB-013）**：测试侧 watcher 读取标记前先执行 `Invoke-EdgeRefresh`（置前 Edge → Ctrl+F5 → 恢复原前台）与 `Wait-DoubaoReady`（轮询等待加载，最长 12s），并记 `EDGE_REFRESH` 日志；`-ForcePoll` 仅自检用；备份 `watch.ps1.bak_before_collab013`。
 - 每次运行：
   1. 若存在暂停文件 `%TEMP%\collab_bus_test\PAUSE`，只记日志 `PAUSED` 并退出；
   2. 用 UIA TextPattern 只读读取 Edge 豆包会话页面文本（要求 Edge 保持打开、豆包会话标签存在且已登录；读不到则记 `SKIP_EDGE_UNREADABLE`）；
