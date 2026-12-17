@@ -1,0 +1,395 @@
+﻿diff --git a/mooncake-store/include/ha/oplog/ordered_oplog_writer.h b/mooncake-store/include/ha/oplog/ordered_oplog_writer.h
+index 9d0cccb..37f99dc 100644
+--- a/mooncake-store/include/ha/oplog/ordered_oplog_writer.h
++++ b/mooncake-store/include/ha/oplog/ordered_oplog_writer.h
+@@ -20,6 +20,9 @@ namespace mooncake {
+ 
+ struct OrderedOpLogWriterConfig {
+     size_t max_entries_per_batch{1024};
++    // etcd 默认 --max-request-bytes 为 1.5MiB；按 base64 编码后的估算字节
++    // 提前封批，避免多条中等记录拼成超过 etcd 上限的单个 value。
++    size_t max_batch_bytes{1024 * 1024};
+     DurablePrefix initial_durable_prefix{};
+     std::chrono::milliseconds retry_timeout{0};
+ };
+diff --git a/mooncake-store/src/cvm/inter_master_rpc.cpp b/mooncake-store/src/cvm/inter_master_rpc.cpp
+index fbb54a7..cc25c49 100644
+--- a/mooncake-store/src/cvm/inter_master_rpc.cpp
++++ b/mooncake-store/src/cvm/inter_master_rpc.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "cvm/etcd_view_store.h"
+ #include "master_client.h"
++#include "rpc_helper.h"
+ #include "rpc_service.h"
+ #include "store_rpc_client_io_context.h"
+ 
+@@ -475,7 +476,15 @@ tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::invoke_rpc(
+                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+             }
+             if constexpr (std::is_void_v<ReturnType>) {
+-                result->result();
++                using VoidResponse = decltype(result->result());
++                if constexpr (TlExpected<VoidResponse>) {
++                    auto response = result->result();
++                    if (!response) {
++                        co_return tl::make_unexpected(response.error());
++                    }
++                } else {
++                    result->result();
++                }
+                 co_return tl::expected<ReturnType, ErrorCode>{};
+             } else {
+                 co_return result->result();
+diff --git a/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp b/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
+index 6c8cbc1..b4b8d00 100644
+--- a/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
++++ b/mooncake-store/src/ha/oplog/ordered_oplog_writer.cpp
+@@ -84,8 +84,25 @@ struct OrderedOpLogWriter::Impl {
+         if (batch_busy || committed_entries.empty()) {
+             return;
+         }
+-        size_t count =
++        // Bound the batch by encoded bytes as well as entry count: etcd rejects
++        // a request whose value exceeds --max-request-bytes (default 1.5MiB)
++        // and the batch JSON base64-encodes every payload.
++        size_t count = 0;
++        size_t encoded_bytes = 0;
++        const size_t max_count =
+             std::min(committed_entries.size(), config.max_entries_per_batch);
++        for (; count < max_count; ++count) {
++            const auto& entry = committed_entries[count].entry;
++            const size_t entry_bytes =
++                4 * ((entry.payload.size() + 2) / 3) +
++                entry.tenant_id.size() + entry.object_key.size() + 64;
++            // Always seal at least one entry: a single record may legitimately
++            // exceed the budget (it is still bounded by the per-entry payload
++            // cap), and refusing to seal would stall the writer.
++            if (count > 0 && encoded_bytes + entry_bytes > config.max_batch_bytes)
++                break;
++            encoded_bytes += entry_bytes;
++        }
+         // Never split a commit group across records: if the cap lands in the
+         // middle of a group, extend the seal to the end of that group. The
+         // cap is a batching efficiency knob; a group's atomicity is not.
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index 705274f..28fb7be 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -1608,6 +1608,7 @@ MasterService::TryVSegmentPutStart(const UUID& client_id,
+         replicas.emplace_back(reservation.replica, ReplicaStatus::PROCESSING);
+     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> inserted =
+         tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
++    bool existing_incomplete = false;
+     {
+         MetadataAccessorRW accessor(this, ObjectIdentity{*normalized, key},
+                                     MetadataAccessorRW::CreateKey{});
+@@ -1623,6 +1624,11 @@ MasterService::TryVSegmentPutStart(const UUID& client_id,
+             } else {
+                 inserted = tl::make_unexpected(grown.error());
+             }
++        } else {
++            const auto& existing = accessor.Get();
++            existing_incomplete =
++                !(existing.HasReplica(&Replica::fn_is_completed) &&
++                  existing.AllReplicas(&Replica::fn_is_completed));
+         }
+     }
+     if (!inserted) {
+@@ -1636,6 +1642,16 @@ MasterService::TryVSegmentPutStart(const UUID& client_id,
+                 LOG(ERROR) << "VSegment reservation rollback failed: "
+                            << toString(error);
+         }
++        if (existing_incomplete) {
++            // A processing object is not a completed put: a retry must not
++            // be reported as success, or it would be lost on replay.
++            LOG(INFO) << "key=" << key << ", info=object_processing";
++            return tl::make_unexpected(
++                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
++        }
++        if (inserted.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
++            LOG(INFO) << "key=" << key << ", info=object_already_exists";
++        }
+         return tl::make_unexpected(inserted.error());
+     }
+     if (weight_lock) {
+@@ -2225,12 +2241,28 @@ ErrorCode MasterService::RunVSegmentOwnershipReconcile(
+             // The release hook stages state and ACK detaches it. Removing
+             // here would lose the manager before the release hook can
+             // export it.
++            const uint16_t slot_index =
++                static_cast<uint16_t>(std::stoul(partition_id));
++            // Use expected ownership, not ready ownership: after a restart
++            // the slot is expected-owned but not ready until its
++            // metadata/vsegment state is installed. Using OwnsSlot() here
++            // would create a recovery cycle (ready requires reconcile,
++            // reconcile requires ready).
++            const bool owns_slot =
++                acquiring == partition_id ||
++                CheckSlotServiceability(slot_index) !=
++                    ErrorCode::SLOT_NOT_OWNED;
++            if (route.owner_submaster_id.empty() && owns_slot) {
++                // Recovery: an empty route owner cannot be reconciled as
++                // local; claim the slot this master owns so the partition is
++                // activated instead of being left foreign forever.
++                route.owner_submaster_id = master_id_;
++            }
+             if (route.owner_submaster_id != master_id_) {
+                 ++vseg_stats[2];
+                 return;
+             }
+-            if (acquiring != partition_id &&
+-                !OwnsSlot(static_cast<uint16_t>(std::stoul(partition_id)))) {
++            if (!owns_slot) {
+                 ++vseg_stats[2];
+                 return;
+             }
+@@ -10145,12 +10177,23 @@ auto MasterService::CleanupStaleBeforeWrite(const char* why,
+     if (cleanup_plan.removed_ids.empty()) {
+         return {};
+     }
++    // Classify before persistence marks the stale replicas removed: only a
++    // fully completed object may report OBJECT_ALREADY_EXISTS below.
++    const bool all_completed_before_cleanup =
++        metadata.HasReplica(&Replica::fn_is_completed) &&
++        metadata.AllReplicas(&Replica::fn_is_completed);
+     auto persist_result = PersistStaleHandleCleanupForHA(
+         why, tenant_id, key, metadata, cleanup_plan);
+     if (!persist_result) {
+         return tl::make_unexpected(persist_result.error());
+     }
+     if (enable_oplog_) {
++        if (!all_completed_before_cleanup) {
++            LOG(INFO) << "key=" << key << ", info=object_processing";
++            return tl::make_unexpected(
++                ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
++        }
++        LOG(INFO) << "key=" << key << ", info=object_already_exists";
+         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+     }
+     if (CleanupStaleHandles(key, tenant_id, accessor.Get(),
+@@ -10284,15 +10327,30 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
+         }
+         if (accessor.IsPublished()) {
+             auto& metadata = accessor.Get();
+-            if (metadata.HasReplica(&Replica::fn_is_completed) ||
++            const bool any_completed =
++                metadata.HasReplica(&Replica::fn_is_completed);
++            const bool all_completed =
++                any_completed &&
++                metadata.AllReplicas(&Replica::fn_is_completed);
++            if (!all_completed &&
+                 metadata.put_start_time + put_start_discard_timeout_sec_ >=
+                     now) {
++                // An in-flight or failed-PutEnd object is not a completed
++                // put. Reporting OBJECT_ALREADY_EXISTS here would let the
++                // client treat the retry as success and lose the object on
++                // replay.
++                LOG(INFO) << "key=" << key << ", info=object_processing";
++                return tl::make_unexpected(
++                    ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
++            }
++            if (any_completed) {
+                 // A put of what the store already holds is a read of it: the
+                 // writer just showed the object is still wanted.
+                 if (HasReadableReplica(metadata)) {
+                     metadata.GrantReadLease(
+                         std::chrono::milliseconds(default_kv_lease_ttl_));
+                 }
++                LOG(INFO) << "key=" << key << ", info=object_already_exists";
+                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+             }
+             if (enable_oplog_ && ordered_oplog_writer_) {
+@@ -10546,16 +10604,9 @@ auto MasterService::PutEndInternal(const UUID& client_id,
+         }
+     }
+ 
+-    // If the object is completed, remove it from the processing set.
+-    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
+-        accessor.InProcessing()) {
+-        accessor.EraseFromProcessing();
+-    }
+-
+     SyncCacheTotalAccounting(metadata);
+     // TODO: add inc_nof_cache_nums() (ranhaojia)
+     metadata.GrantReadLease(std::chrono::milliseconds::zero());
+-    PublishKvStored(key, metadata, object_id.tenant_id);
+ 
+     // TODO(P99-diag): Temporarily disable PutEnd IO-pattern recording. The
+     // synchronous feedback path runs every 64 accesses and was observed to
+@@ -10598,10 +10649,26 @@ auto MasterService::PutEndInternal(const UUID& client_id,
+             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
+         pt_object_oplog.End(result ? 0 : -1);
+         if (!result) {
++            // Never report success when the durable PUT_END was not queued:
++            // revert the completion and keep the key in the processing set so
++            // the client's retry can finish it instead of leaving a phantom
++            // object that disappears after replay.
++            metadata.VisitReplicas(
++                is_target_replica, [](Replica& replica) {
++                    if (replica.is_completed()) replica.mark_processing();
++                });
+             LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
+                          << ", err=" << static_cast<int>(result.error());
++            pt_shard_lock_hold.End(-1);
++            return tl::make_unexpected(result.error());
+         }
+     }
++    PublishKvStored(key, metadata, object_id.tenant_id);
++    // If the object is completed, remove it from the processing set.
++    if (metadata.AllReplicas(&Replica::fn_is_completed) &&
++        accessor.InProcessing()) {
++        accessor.EraseFromProcessing();
++    }
+     if (advanced_primary_write) {
+         import_write->Accept();
+     }
+diff --git a/mooncake-store/src/nof/nof_memory_domain.cpp b/mooncake-store/src/nof/nof_memory_domain.cpp
+index 57612ba..b760726 100644
+--- a/mooncake-store/src/nof/nof_memory_domain.cpp
++++ b/mooncake-store/src/nof/nof_memory_domain.cpp
+@@ -49,6 +49,21 @@ int NofCudaPin(void *provider_ctx, void *addr, size_t length,
+     CUcontext ctx = nullptr;
+     CUresult rc = cuPointerGetAttribute(&ctx, CU_POINTER_ATTRIBUTE_CONTEXT,
+                                         reinterpret_cast<CUdeviceptr>(addr));
++    if (rc == CUDA_SUCCESS && ctx == nullptr) {
++        // VMM allocations (cuMemCreate + cuMemMap, e.g. PyTorch caching
++        // allocator or the GeForce P2P hook) have no per-pointer context
++        // bookkeeping: cuPointerGetAttribute succeeds but returns NULL.
++        // Fall back to the current context so cuMemGetAddressRange and the
++        // peer-memory registration can proceed. Normal cuMemAlloc pointers
++        // return a non-NULL context and never take this branch.
++        CUresult grc = cuCtxGetCurrent(&ctx);
++        LOG(WARNING) << "NoF CUDA provider pin: pointer context NULL (VMM "
++                     << "allocation), fallback cuCtxGetCurrent rc="
++                     << static_cast<int>(grc) << " ctx=" << ctx;
++        if (grc != CUDA_SUCCESS || ctx == nullptr) {
++            return -EIO;
++        }
++    }
+     if (rc != CUDA_SUCCESS || ctx == nullptr) {
+         LOG(ERROR) << "NoF CUDA provider pin: cuPointerGetAttribute failed rc="
+                    << static_cast<int>(rc);
+diff --git a/mooncake-store/src/vsegment/vsegment_ha.cpp b/mooncake-store/src/vsegment/vsegment_ha.cpp
+index 6e59c87..89c6e22 100644
+--- a/mooncake-store/src/vsegment/vsegment_ha.cpp
++++ b/mooncake-store/src/vsegment/vsegment_ha.cpp
+@@ -1,15 +1,50 @@
+ #include "vsegment/vsegment_ha.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <mutex>
+ #include <unordered_set>
+ 
+ #include "master_perf.h"
+ #include "mooncake_logging.h"
++#include "common/zstd_util.h"
+ 
+ namespace mooncake::vsegment {
+ namespace {
+ 
++// A single etcd request defaults to --max-request-bytes=1.5MiB and the batch
++// JSON base64-encodes the payload, so keep the compressed snapshot well below
++// that. Full checkpoints grow with in-flight operations; compression keeps the
++// common case far under this cap and an oversized record fails explicitly
++// instead of being silently dropped.
++constexpr size_t kVSegmentStatePayloadLimit = 768 * 1024;
++constexpr size_t kVSegmentStateMaxDecompressedSize = 64 * 1024 * 1024;
++
++bool IsZstdFrame(const std::string& payload) {
++    static constexpr unsigned char kZstdMagic[4] = {0x28, 0xB5, 0x2F, 0xFD};
++    return payload.size() >= sizeof(kZstdMagic) &&
++           std::memcmp(payload.data(), kZstdMagic, sizeof(kZstdMagic)) == 0;
++}
++
++// New records are zstd-compressed JSON; legacy records are plain JSON.
++bool DecodeVSegmentPayload(const std::string& payload, std::string* json,
++                           std::string* detail) {
++    if (!IsZstdFrame(payload)) {
++        *json = payload;
++        return true;
++    }
++    try {
++        auto bytes = zstd_decompress(
++            reinterpret_cast<const uint8_t*>(payload.data()), payload.size(),
++            kVSegmentStateMaxDecompressedSize);
++        json->assign(bytes.begin(), bytes.end());
++        return true;
++    } catch (const std::exception& error) {
++        if (detail != nullptr) *detail = error.what();
++        return false;
++    }
++}
++
+ bool SameState(const VSegmentStateSnapshot& left,
+                const VSegmentStateSnapshot& right) {
+     // 写路径加速：结构化字段比较（各 struct 已提供 operator==），替代原先
+@@ -141,10 +176,38 @@ ErrorCode OrderedOpLogVSegmentCommitter::CommitDeferred(
+     pt_serialize.Start();
+     std::string payload;
+     struct_json::to_json(record, payload);
++    std::string encoded;
++    try {
++        auto compressed = zstd_compress(payload, 3);
++        encoded.assign(compressed.begin(), compressed.end());
++    } catch (const std::exception& error) {
++        if (detail) *detail = error.what();
++        pt_serialize.End(-1);
++        return ErrorCode::INVALID_PARAMS;
++    }
++    if (encoded.size() > kVSegmentStatePayloadLimit) {
++        if (detail)
++            *detail = "vsegment state payload too large: json=" +
++                      std::to_string(payload.size()) +
++                      " compressed=" + std::to_string(encoded.size()) +
++                      " limit=" + std::to_string(kVSegmentStatePayloadLimit);
++        pt_serialize.End(-1);
++        return ErrorCode::INVALID_PARAMS;
++    }
++    if (record.full_state) {
++        // Full checkpoints are rewritten after restarts / revision jumps and
++        // are the only records large enough to approach the etcd value limit.
++        LOG(INFO) << "vsegment_full_state_commit partition_id="
++                  << state.partition_id << " revision="
++                  << state.metadata_revision
++                  << " operations=" << state.operation_vsegments.size()
++                  << " json_bytes=" << payload.size()
++                  << " compressed_bytes=" << encoded.size();
++    }
+     OpLogEntry entry;
+     entry.op_type = OpType::VSEGMENT_STATE;
+     entry.object_key = state.partition_id;
+-    entry.payload = std::move(payload);
++    entry.payload = std::move(encoded);
+     entry.checksum = ComputeOpLogChecksum(entry.payload);
+     std::string validation_detail;
+     if (!ValidateOpLogEntrySize(entry, &validation_detail)) {
+@@ -292,8 +355,12 @@ ErrorCode ReplayVSegmentState(
+             return ErrorCode::CHECKSUM_MISMATCH;
+         }
+         VSegmentOpLogRecord record;
++        std::string json;
++        if (!DecodeVSegmentPayload(entry.payload, &json, detail)) {
++            return ErrorCode::INVALID_PARAMS;
++        }
+         try {
+-            struct_json::from_json(record, entry.payload);
++            struct_json::from_json(record, json);
+         } catch (const std::exception& error) {
+             if (detail) *detail = error.what();
+             return ErrorCode::INVALID_PARAMS;
+@@ -352,8 +419,12 @@ ErrorCode ApplyVSegmentStateEntry(
+         return ErrorCode::INVALID_PARAMS;
+     }
+     VSegmentOpLogRecord record;
++    std::string json;
++    if (!DecodeVSegmentPayload(entry.payload, &json, detail)) {
++        return ErrorCode::INVALID_PARAMS;
++    }
+     try {
+-        struct_json::from_json(record, entry.payload);
++        struct_json::from_json(record, json);
+     } catch (const std::exception& error) {
+         if (detail) *detail = error.what();
+         return ErrorCode::INVALID_PARAMS;
