@@ -1,0 +1,378 @@
+From 15cd25f9010413e698564ff5b7911fa6d640ca10 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Mon, 21 Dec 2026 20:54:29 +0800
+Subject: [PATCH] fix(store): vsegment readiness gate and memory vsegment
+ eviction on 1113 baseline
+
+---
+ mooncake-store/include/master_service.h       |  24 +++-
+ .../include/metadata/lease_eviction_index.h   |  21 +++-
+ mooncake-store/include/rpc_service.h          |   2 +
+ mooncake-store/src/master_admin_service.cpp   |  28 ++++-
+ mooncake-store/src/master_service.cpp         | 113 +++++++++++++++++-
+ mooncake-store/src/rpc_service.cpp            |   8 ++
+ 6 files changed, 187 insertions(+), 9 deletions(-)
+
+diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
+index f48ef07e..1933b3ba 100644
+--- a/mooncake-store/include/master_service.h
++++ b/mooncake-store/include/master_service.h
+@@ -247,6 +247,17 @@ class MasterService {
+     // quota) for the periodic "VSegment Storage" log line; returns an empty
+     // string when vsegment is disabled.
+     std::string GetVSegmentStorageLogLine() const;
++    // True when vsegment is either disabled or fully initialized and its pool
++    // has formed capacity. False while auto-plan is waiting to publish or the
++    // background init / first reconcile sweep is still running, so /health does
++    // not advertise readiness before writes can succeed.
++    [[nodiscard]] bool IsVSegmentReadyForTraffic() const;
++    // True while vsegment is expected/initializing; PutStart returns the
++    // retryable VSEGMENT_SERVICE_NOT_READY instead of falling back to classic
++    // allocation and failing with NO_AVAILABLE_HANDLE.
++    [[nodiscard]] bool IsVSegmentInitializingForTraffic() const;
++    // Human-readable vsegment init state for health diagnostics.
++    [[nodiscard]] std::string GetVSegmentInitStateName() const;
+     void SetVSegmentService(
+         std::shared_ptr<vsegment::VSegmentService> service) {
+         vsegment_service_ = std::move(service);
+@@ -1630,7 +1641,14 @@ class MasterService {
+         return std::make_unique<metadata::Namespace>(
+             tenant_id, policy_,
+             policy_ == nullptr ? nullptr
+-                               : policy_->OnNamespaceCreated(tenant_id));
++                               : policy_->OnNamespaceCreated(tenant_id),
++            // Memory eviction must also rank memory-medium vsegment replicas.
++            // File completed classic memory replicas and completed
++            // memory-medium vsegment replicas here.
++            std::make_unique<metadata::LeaseEvictionIndex>(
++                [this](const Replica& replica) {
++                    return IsMemoryEvictionIndexReplica(replica);
++                }));
+     }};
+     MasterStoreBackend weight_backend_{*this};
+     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
+@@ -1694,6 +1712,10 @@ class MasterService {
+     void ReleaseVSegmentReplicaState(
+         const ObjectMetadata& metadata,
+         const std::function<bool(const Replica&)>& pred_fn);
++    // Replica kinds that memory eviction may take and the lease eviction index
++    // therefore files: completed classic memory replicas and completed
++    // memory-medium vsegment replicas.
++    bool IsMemoryEvictionIndexReplica(const Replica& replica) const;
+     size_t EraseReplicasWithCacheTotalAccounting(
+         ObjectMetadata& metadata,
+         const std::function<bool(const Replica&)>& pred_fn,
+diff --git a/mooncake-store/include/metadata/lease_eviction_index.h b/mooncake-store/include/metadata/lease_eviction_index.h
+index eea95192..b3d19632 100644
+--- a/mooncake-store/include/metadata/lease_eviction_index.h
++++ b/mooncake-store/include/metadata/lease_eviction_index.h
+@@ -26,6 +26,7 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <limits>
+ #include <map>
+ #include <memory>
+@@ -53,8 +54,14 @@ class LeaseEvictionIndex final : public EvictionIndex {
+    public:
+     static constexpr Clock::duration kBucketWidth =
+         std::chrono::milliseconds(100);
++    // Optional per-replica predicate replacing the default memory-replica
++    // check, so a namespace can also file memory-medium vsegment replicas
++    // (and keep NoF-medium ones out).
++    using ReplicaQualifier = std::function<bool(const Replica&)>;
+ 
+-    LeaseEvictionIndex() : EvictionIndex(/*observes_reads=*/false) {}
++    explicit LeaseEvictionIndex(ReplicaQualifier replica_qualifier = {})
++        : EvictionIndex(/*observes_reads=*/false),
++          replica_qualifier_(std::move(replica_qualifier)) {}
+ 
+     // Whether eviction may ever take memory from `metadata`.
+     [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata) {
+@@ -64,11 +71,20 @@ class LeaseEvictionIndex final : public EvictionIndex {
+                });
+     }
+ 
++    [[nodiscard]] bool QualifiesForIndex(
++        const ObjectMetadata& metadata) const {
++        if (metadata.IsHardPinned()) return false;
++        if (!replica_qualifier_) return Qualifies(metadata);
++        return metadata.HasReplica([this](const Replica& replica) {
++            return replica_qualifier_(replica);
++        });
++    }
++
+     void OnRead(const route::ReadGuard&) override {}
+ 
+     void OnWrite(const route::WriteGuard& guard) override {
+         route::SlotOwnerState& owner = guard.owner_state();
+-        const bool file = guard.has_object() && Qualifies(guard.metadata());
++        const bool file = guard.has_object() && QualifiesForIndex(guard.metadata());
+         const Rank rank = file ? RankOf(guard.metadata()) : 0;
+         const Lease* const lease =
+             file ? GroupLeaseOf(guard.metadata()) : nullptr;
+@@ -412,6 +428,7 @@ class LeaseEvictionIndex final : public EvictionIndex {
+         }
+     }
+ 
++    const ReplicaQualifier replica_qualifier_;
+     mutable std::mutex mutex_;
+     Buckets buckets_;
+     // Each keyed by the lease it holds. Declared after the buckets, so every
+diff --git a/mooncake-store/include/rpc_service.h b/mooncake-store/include/rpc_service.h
+index 13ec566b..532de74a 100644
+--- a/mooncake-store/include/rpc_service.h
++++ b/mooncake-store/include/rpc_service.h
+@@ -442,6 +442,8 @@ class WrappedMasterService {
+     // quota). Forwarded for the periodic VSegment Storage log; empty when
+     // vsegment is disabled.
+     std::string GetVSegmentStorageLogLine() const;
++    bool IsVSegmentReadyForTraffic() const;
++    std::string GetVSegmentInitStateName() const;
+ 
+     // Inter-master allocation forwarding (CVM plan B): allocate memory
+     // replicas in this submaster's locally mounted segments on behalf of a
+diff --git a/mooncake-store/src/master_admin_service.cpp b/mooncake-store/src/master_admin_service.cpp
+index c375a782..745af1e8 100644
+--- a/mooncake-store/src/master_admin_service.cpp
++++ b/mooncake-store/src/master_admin_service.cpp
+@@ -363,12 +363,18 @@ bool MasterAdminServer::Start() {
+                 std::vector<std::string> pieces;
+                 if (overview) {
+                     std::ostringstream header;
++                    const bool vsegment_ready =
++                        snapshot.service
++                            ? snapshot.service->IsVSegmentReadyForTraffic()
++                            : true;
+                     header << "role="
+                            << ha::MasterRuntimeRoleToString(snapshot.state)
+                            << ", state="
+                            << ha::MasterRuntimeStateToString(snapshot.state)
+                            << ", service_ready="
+-                           << (snapshot.service_available ? "true" : "false");
++                           << (snapshot.service_available && vsegment_ready
++                                   ? "true"
++                                   : "false");
+                     pieces.push_back(header.str());
+                 }
+                 pieces.push_back(
+@@ -603,9 +609,13 @@ std::string MasterAdminServer::BuildMetricsSummaryText() const {
+     RefreshStorageMetrics();
+     const auto snapshot = SnapshotState();
+     std::ostringstream oss;
++    const bool vsegment_ready =
++        snapshot.service ? snapshot.service->IsVSegmentReadyForTraffic() : true;
++    const bool service_ready = snapshot.service_available && vsegment_ready;
+     oss << "role=" << ha::MasterRuntimeRoleToString(snapshot.state)
+         << ", state=" << ha::MasterRuntimeStateToString(snapshot.state)
+-        << ", service_ready=" << (snapshot.service_available ? "true" : "false")
++        << ", service_ready=" << (service_ready ? "true" : "false")
++        << ", vsegment_ready=" << (vsegment_ready ? "true" : "false")
+         << ", master={" << MasterMetricManager::instance().get_summary_string()
+         << "}, ha={" << HAMetricManager::instance().get_summary_string() << "}";
+     // Skip this section when vsegment is disabled (no writable capacity) to
+@@ -640,11 +650,13 @@ struct HttpHealthResponse {
+     std::string role;
+     std::string ha_state;
+     bool service_ready{false};
++    bool vsegment_ready{false};
++    std::string vsegment_state;
+     std::optional<std::string> leader_address;
+     std::optional<uint64_t> view_version;
+ };
+ YLT_REFL(HttpHealthResponse, status, role, ha_state, service_ready,
+-         leader_address, view_version);
++         vsegment_ready, vsegment_state, leader_address, view_version);
+ 
+ void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
+                                      coro_http::coro_http_response& resp) {
+@@ -653,7 +665,15 @@ void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
+     payload.status = "ok";
+     payload.role = ha::MasterRuntimeRoleToString(snapshot.state);
+     payload.ha_state = ha::MasterRuntimeStateToString(snapshot.state);
+-    payload.service_ready = snapshot.service_available;
++    // The service plane being active is not enough when vsegment is enabled:
++    // its pool must have published quota and formed writable capacity before
++    // writes can succeed.
++    payload.vsegment_ready =
++        snapshot.service ? snapshot.service->IsVSegmentReadyForTraffic() : true;
++    payload.vsegment_state =
++        snapshot.service ? snapshot.service->GetVSegmentInitStateName()
++                         : "idle";
++    payload.service_ready = snapshot.service_available && payload.vsegment_ready;
+     if (snapshot.leader_view.has_value()) {
+         payload.leader_address = snapshot.leader_view->leader_address;
+         payload.view_version = snapshot.leader_view->view_version;
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index da95b20d..a6f40a3a 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -6057,6 +6057,78 @@ void MasterService::ReleaseVSegmentReplicaState(
+         });
+ }
+ 
++bool MasterService::IsMemoryEvictionIndexReplica(const Replica& replica) const {
++    if (!replica.is_completed()) return false;
++    return replica.is_memory_replica() || replica.is_vsegment_replica();
++}
++
++bool MasterService::IsVSegmentReadyForTraffic() const {
++    bool auto_plan_enabled = false;
++    {
++        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
++        auto_plan_enabled = vsegment_auto_plan_policy_.member_count > 0;
++        if (auto_plan_enabled) {
++            if (vsegment_auto_plan_gave_up_) return false;
++            if (!vsegment_auto_plan_published_) return false;
++        }
++    }
++    const auto state = vsegment_init_state_.load(std::memory_order_acquire);
++    if (state == VSegmentInitState::kInProgress) return false;
++    if (state == VSegmentInitState::kIdle) {
++        // Non-etcd/non-vsegment deployments never leave kIdle init mode.
++        return !auto_plan_enabled && vsegment_service_ == nullptr;
++    }
++    if (state == VSegmentInitState::kNoQuota) {
++        return !auto_plan_enabled && vsegment_service_ == nullptr;
++    }
++    // kReady: the service and its first reconcile sweep are published. With a
++    // profile quota configured, require at least one formed vsegment so a
++    // just-started pool is not reported ready before any writable handle
++    // exists.
++    const auto service = vsegment_service_;
++    if (!service) return !auto_plan_enabled;
++    if (service->quota_snapshot().profile_specs.empty()) return true;
++    return vsegment::VSegmentMetrics::Instance().formed_capacity_bytes() > 0;
++}
++
++bool MasterService::IsVSegmentInitializingForTraffic() const {
++    bool auto_plan_enabled = false;
++    {
++        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
++        auto_plan_enabled = vsegment_auto_plan_policy_.member_count > 0;
++        if (auto_plan_enabled && !vsegment_auto_plan_gave_up_ &&
++            !vsegment_auto_plan_published_) {
++            return true;
++        }
++    }
++    const auto state = vsegment_init_state_.load(std::memory_order_acquire);
++    if (state == VSegmentInitState::kInProgress) return true;
++    if (auto_plan_enabled && vsegment_service_ == nullptr) return true;
++    return vsegment_service_ != nullptr &&
++           state != VSegmentInitState::kReady;
++}
++
++std::string MasterService::GetVSegmentInitStateName() const {
++    {
++        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
++        if (vsegment_auto_plan_policy_.member_count > 0 &&
++            !vsegment_auto_plan_published_ && !vsegment_auto_plan_gave_up_) {
++            return "auto_plan_pending";
++        }
++    }
++    switch (vsegment_init_state_.load(std::memory_order_acquire)) {
++        case VSegmentInitState::kIdle:
++            return "idle";
++        case VSegmentInitState::kInProgress:
++            return "in_progress";
++        case VSegmentInitState::kReady:
++            return "ready";
++        case VSegmentInitState::kNoQuota:
++            return "no_quota";
++    }
++    return "unknown";
++}
++
+ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
+     ObjectMetadata& metadata,
+     const std::function<bool(const Replica&)>& pred_fn,
+@@ -10108,6 +10180,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
+     if (!plan) {
+         return tl::make_unexpected(plan.error());
+     }
++    if (IsVSegmentInitializingForTraffic()) {
++        // VSegment is configured but its pool is not ready yet. Falling back
++        // to classic allocation here fails with NO_AVAILABLE_HANDLE(-200),
++        // which looks like a permanent capacity error; return the retryable
++        // VSEGMENT_SERVICE_NOT_READY instead.
++        LOG(INFO) << "PutStart deferred: vsegment pool initializing, key=" << key;
++        return tl::make_unexpected(ErrorCode::VSEGMENT_SERVICE_NOT_READY);
++    }
+     if (auto routed =
+             RouteWriteStartToSlotOwner("PutStart", /*upsert=*/false, client_id,
+                                        object_id, slice_length, config)) {
+@@ -14877,13 +14957,37 @@ void MasterService::EvictionThreadFunc() {
+         }
+ 
+         const auto now = std::chrono::system_clock::now();
+-        double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
++        // Memory pool usage covers two disjoint accounting paths: classic
++        // memory replicas (segment allocator tracker) and memory-medium
++        // vsegment extents (which allocate directly from carved segments and
++        // are invisible to the classic allocator). Compare each against its
++        // own capacity and take the higher ratio so a full vsegment profile
++        // triggers the same memory watermark.
++        const auto memory_usage = segment_manager_.GetMemoryUsage();
++        const auto& vsegment_metrics = vsegment::VSegmentMetrics::Instance();
++        const uint64_t vsegment_memory_used =
++            vsegment_metrics.allocated_bytes();
++        const uint64_t vsegment_memory_capacity =
++            vsegment_metrics.formed_capacity_bytes();
++        const double classic_memory_ratio = memory_usage.used_ratio();
++        const double vsegment_memory_ratio =
++            vsegment_memory_capacity > 0
++                ? static_cast<double>(vsegment_memory_used) /
++                      static_cast<double>(vsegment_memory_capacity)
++                : 0.0;
++        const double used_ratio =
++            std::max(classic_memory_ratio, vsegment_memory_ratio);
+         if (used_ratio > eviction_high_watermark_ratio_ ||
+             (need_mem_eviction_ && eviction_ratio_ > 0.0)) {
+             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
+                       << " high_watermark=" << eviction_high_watermark_ratio_
+                       << " need_mem_eviction=" << need_mem_eviction_
+-                      << " eviction_ratio=" << eviction_ratio_;
++                      << " eviction_ratio=" << eviction_ratio_
++                      << " classic_memory_ratio=" << classic_memory_ratio
++                      << " vsegment_memory_ratio=" << vsegment_memory_ratio
++                      << " vsegment_memory_used=" << vsegment_memory_used
++                      << " vsegment_memory_capacity="
++                      << vsegment_memory_capacity;
+             double evict_ratio_target = std::max(
+                 eviction_ratio_,
+                 used_ratio - eviction_high_watermark_ratio_ + eviction_ratio_);
+@@ -15529,6 +15633,11 @@ void MasterService::BatchEvict(double evict_ratio_target,
+         metrics.inc_eviction_fail();
+         metrics.inc_mem_eviction_fail();
+     }
++    // Released memory vsegment extents must be visible to the next watermark
++    // sample immediately, not after the periodic metrics-throttle window.
++    if (vsegment_service_) {
++        vsegment_service_->RefreshMetrics(true);
++    }
+ 
+     }
+ 
+diff --git a/mooncake-store/src/rpc_service.cpp b/mooncake-store/src/rpc_service.cpp
+index dc8fe837..334d612e 100644
+--- a/mooncake-store/src/rpc_service.cpp
++++ b/mooncake-store/src/rpc_service.cpp
+@@ -2517,6 +2517,14 @@ std::string WrappedMasterService::GetVSegmentStorageLogLine() const {
+     return master_service_.GetVSegmentStorageLogLine();
+ }
+ 
++bool WrappedMasterService::IsVSegmentReadyForTraffic() const {
++    return master_service_.IsVSegmentReadyForTraffic();
++}
++
++std::string WrappedMasterService::GetVSegmentInitStateName() const {
++    return master_service_.GetVSegmentInitStateName();
++}
++
+ tl::expected<InterMasterHandshakeResponse, ErrorCode>
+ WrappedMasterService::InterMasterHandshake() {
+     return execute_rpc(
+-- 
+2.54.0.windows.1
+
