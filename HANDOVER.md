@@ -19814,3 +19814,14 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 > - 测试侧需给 bench 增加 `--vsegment_profile_name`（写入 `ReplicateConfig.vsegment_profile_name`）做介质定向。
 >
 > **后续**：已派 `NOF-261`（`taskbooks/NOF-261.md`，seq=16）给测试 agent：先恢复 NOF-241（重跑 provider 脚本、记录新基线，原 md5 不可逆需如实记录），再按修复后代码复验 C1/B-1/B-2/C-2，随后继续 NOF-260。rebase 到 yy `supercache-snapshot-nof @ 55c8a0c` 与 PR-A/PR-B 待回归通过后进行。
+>
+> **NOF-261 回执摘要（2026-12-21，基线 `238e1f3`，cmake 3.31.12，master md5 `625d61b5b861a596a3dd1078e531f45d`）**：
+> - **§1 NOF-241 已恢复**：按 `/tmp/nof241_seg_providers.sh` 原参数重启 2 个内存 provider（50181/50182），master 重新注册/挂载；旧 etcd 基线 `dec79fa5…` 不可逆，新基线 28 keys（--print-value-only dump md5 `ae26988c6f3170f6c5c1f85778a9314a`）；health serving、VSegment enabled=1、写 4/4 ok；node3 4420 未动。
+> - **§2.1 单测**：6 目标均链接成功（LINK_GROUP 生效；父提交 22441a8 链接失败）；`eviction_index_test` 13、`evictor_test` 26、`eviction_strategy_test` 4、`vsegment_reconcile_pending_test` 3 全通过；`vsegment_test` 122 passed/9 failed（列名 4 个）、`master_service_test` 101 passed/7 failed（列名 3 个），归属待 NOF-262 A1 在父提交对照确认。
+> - **§2.2 B-1 通过**：ready 前 `/health` `service_ready=false/vsegment_ready=false/vsegment_state=auto_plan_pending`、formed=0；30 次写全部 `-106 VSEGMENT_SERVICE_NOT_READY`，`-200=0`；ready（formed 2GiB）后 4/4 写 ok、读 verify 0；3 轮重启后均成立；无 quota 场景 `no_quota` 且 `vsegment_ready=true`；22 成员规模未测。
+> - **§2.3 B-2 通过**：18 轮新进程首连，`-600/INVALID_PARAMS/vsegment_fail=0`；实测 1 次 `-802 NOF_ENDPOINT_UNAVAILABLE`（伴随 URMA qpair err=-5/spdk qpair alloc fail）；实测 1 次 attach 重试 `attempt=1/2 rc=-19` 100ms 后成功 8/8；`nof_attach_retries_total`/`nof_attach_failures_total` 可采（正常路径 0）。
+> - **§2.4 C-2 通过（含观察项）**：混合集群 `vseg_nof265` 2×8GiB memory + 2×20GiB NoF、默认 0.90/0.05；
+>   - 内存侧定向写入（`--vsegment_profile_name=default-*`）：watermark `0.93→0.969` 正面触发 10 轮淘汰 1265 键/5.305GB，回落 `0.86279`，`master_successful_evictions_total=10`（evicted_key_count=1265）、`_nof=0`、NoF 键 0 丢失、verify 0 mismatch、未抽干；写入期 1 次 -1401。
+>   - NoF 侧定向写入（`default-NoF`）：未到 0.90（最高 0.649），在 `used=27,917,287,424` 出现 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`/`VSEGMENT_CREATING` 触发 `need_nof_eviction`，54 轮淘汰 3330 键/13.967GB，`_nof` 计数正确、`_mem` 不变；内存键 3534 全存活、NoF verify ok=6314+基线 160、未抽干；观察项：NoF 池增长受配额压力提前触发，需 A2 取证；重启后 `master_total_nof_capacity_bytes=0`/`master_nof_allocated_bytes=0`（A3 确认）但读 verify 全通过。
+> - **§3 NOF-260 尚未开始**；已派 `NOF-262`（`taskbooks/NOF-262.md`，seq=17）：A1 单测失败归属（父提交 22441a8 对照）、A2 NoF 水位观察取证、A3 重启指标确认、B 按 `NOF-260` 执行全部故障注入/soak/并发策略介质分离。
+> - 关键结论：NOF-259 四类修复（B-1/B-2/C-2/C-1 链接）均获实测通过；待办为 NOF-260 补强、单测基线归属、观察项取证，然后 rebase/PR。
