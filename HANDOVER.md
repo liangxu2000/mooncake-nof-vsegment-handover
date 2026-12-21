@@ -19854,3 +19854,5 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 > - **结论**：NOF-262 修复（FI-4/A2）经 NOF-263 实测通过；NOF-260 补强 A–G 闭环（F2/F3 为源码核查、F4 可选项未验证）；单 master 范围内淘汰验收充分。下一步：rebase 到 yy `supercache-snapshot-nof @ 55c8a0c` 并准备 PR1/PR2；HA/standby/多 master 仍待用户确认是否另派任务。
 >
 > **rebase 与 PR（2026-12-21）**：10 个提交已无冲突 rebase 到 `yy/supercache-snapshot-nof @ 55c8a0c`（新提交 `47c45998..6135de74`），已 force-push 到 fork `feat/nof-vsegment-1214`；已创建 **PR2**：`https://github.com/yyyuanhao426-hash/Mooncake/pull/14`（base `supercache-snapshot-nof`，含完整移植+淘汰/恢复修复；本地备份 `backup/nof-vsegment-1214-cb69d44`）。PR1（纯 1113 基线修复）尚待从 NOF-259 修复中拆分 B-1 就绪门控/B-2 客户端错误码重试/C-2 内存 vsegment 淘汰并单独基线回归后再提。
+>
+> **PR1 已提交（2026-12-21）**：`https://github.com/yyyuanhao426-hash/Mooncake/pull/15`（base `supercache-snapshot-nof`，head `liangxu2000:pr1/baseline-fixes`，commit `15cd25f9`）——纯基线修复仅含 B-1 vsegment 就绪门控（/health `vsegment_ready/vsegment_state`、`-106` 可重试）与 C-2 内存 vsegment 淘汰（LeaseEvictionIndex 注入判定、内存水位取 `max(classic, vsegment(allocated/formed))`、BatchEvict 刷新指标），6 文件 +187/−9；B-2（`VSegmentNoFOperationState` 为 NoF 移植引入）与 C-1 留 PR2；纯基线构建/单测回归待补。PR2 已评论依赖 PR1，PR1 合入后 PR2 rebase 去除重复部分。
