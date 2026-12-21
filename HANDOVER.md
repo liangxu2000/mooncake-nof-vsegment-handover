@@ -19825,3 +19825,5 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 >   - NoF 侧定向写入（`default-NoF`）：未到 0.90（最高 0.649），在 `used=27,917,287,424` 出现 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`/`VSEGMENT_CREATING` 触发 `need_nof_eviction`，54 轮淘汰 3330 键/13.967GB，`_nof` 计数正确、`_mem` 不变；内存键 3534 全存活、NoF verify ok=6314+基线 160、未抽干；观察项：NoF 池增长受配额压力提前触发，需 A2 取证；重启后 `master_total_nof_capacity_bytes=0`/`master_nof_allocated_bytes=0`（A3 确认）但读 verify 全通过。
 > - **§3 NOF-260 尚未开始**；已派 `NOF-262`（`taskbooks/NOF-262.md`，seq=17）：A1 单测失败归属（父提交 22441a8 对照）、A2 NoF 水位观察取证、A3 重启指标确认、B 按 `NOF-260` 执行全部故障注入/soak/并发策略介质分离。
 > - 关键结论：NOF-259 四类修复（B-1/B-2/C-2/C-1 链接）均获实测通过；待办为 NOF-260 补强、单测基线归属、观察项取证，然后 rebase/PR。
+>
+> **派单规范（2026-12-21 用户明确要求，自 NOF-263 起执行）**：具体任务内容只写进 handover 仓 `taskbooks/NOF-xxx.md` 并推送；豆包派单消息只发最短指针（任务号 + `git pull and do task NOF-xxx` + handover commit），禁止再把任务书正文粘贴/转述到消息里。NOF-262 已按旧方式发出，不重发。
