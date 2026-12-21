@@ -1,0 +1,847 @@
+﻿From 238e1f3d15efead4b1091ed4278c6aa07f3562c5 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Mon, 21 Dec 2026 09:44:42 +0800
+Subject: [PATCH] fix(nof): address NOF-259 findings (readiness, retryable
+ errors, memory vsegment eviction, test link)
+
+---
+ mooncake-store/include/client_metric.h        |  20 +++
+ mooncake-store/include/master_service.h       |  25 +++-
+ .../include/metadata/lease_eviction_index.h   |  21 ++-
+ mooncake-store/include/nof/nvmeof_initiator.h |   4 +
+ mooncake-store/include/nof/spdk_initiator.h   |   1 +
+ mooncake-store/include/rpc_service.h          |   2 +
+ mooncake-store/include/transfer_task.h        |   3 +-
+ mooncake-store/include/types.h                |   2 +
+ .../include/vsegment/vsegment_manager.h       |   5 +
+ .../include/vsegment/vsegment_metrics.h       |  10 ++
+ mooncake-store/src/master_admin_service.cpp   |  28 +++-
+ mooncake-store/src/master_service.cpp         | 121 +++++++++++++++++-
+ mooncake-store/src/nof/spdk_initiator.cpp     |  36 +++++-
+ mooncake-store/src/rpc_service.cpp            |   8 ++
+ mooncake-store/src/transfer_task.cpp          |  27 +++-
+ mooncake-store/src/types.cpp                  |   1 +
+ .../src/vsegment/vsegment_manager.cpp         |   5 +
+ .../src/vsegment/vsegment_metrics.cpp         |  13 ++
+ .../src/vsegment/vsegment_service.cpp         |   3 +
+ mooncake-store/tests/CMakeLists.txt           |  16 +++
+ 20 files changed, 334 insertions(+), 17 deletions(-)
+
+diff --git a/mooncake-store/include/client_metric.h b/mooncake-store/include/client_metric.h
+index b0f56df..d9effac 100644
+--- a/mooncake-store/include/client_metric.h
++++ b/mooncake-store/include/client_metric.h
+@@ -901,6 +901,14 @@ struct NofMetric {
+           nof_write_errors(
+               "mooncake_nof_write_errors_total",
+               "Failed NoF write I/O attempts (submission or completion)",
++              labels),
++          nof_attach_retries(
++              "mooncake_nof_attach_retries_total",
++              "Explicit NoF controller attach retries after a transient failure",
++              labels),
++          nof_attach_failures(
++              "mooncake_nof_attach_failures_total",
++              "NoF controller attach/open failures after retries exhausted",
+               labels) {
+         nof_read_bytes.inc(0);
+         nof_write_bytes.inc(0);
+@@ -908,6 +916,8 @@ struct NofMetric {
+         nof_write_ops.inc(0);
+         nof_read_errors.inc(0);
+         nof_write_errors.inc(0);
++        nof_attach_retries.inc(0);
++        nof_attach_failures.inc(0);
+     }
+ 
+     ylt::metric::counter_t nof_read_bytes;
+@@ -916,6 +926,8 @@ struct NofMetric {
+     ylt::metric::counter_t nof_write_ops;
+     ylt::metric::counter_t nof_read_errors;
+     ylt::metric::counter_t nof_write_errors;
++    ylt::metric::counter_t nof_attach_retries;
++    ylt::metric::counter_t nof_attach_failures;
+ 
+     void ObserveRead(uint64_t bytes) {
+         nof_read_ops.inc();
+@@ -931,6 +943,12 @@ struct NofMetric {
+ 
+     void RecordWriteErrors() { nof_write_errors.inc(); }
+ 
++    void RecordAttachRetries(uint64_t count) {
++        if (count > 0) nof_attach_retries.inc(static_cast<int64_t>(count));
++    }
++
++    void RecordAttachFailure() { nof_attach_failures.inc(); }
++
+     void serialize(std::string& str) {
+         nof_read_bytes.serialize(str);
+         nof_write_bytes.serialize(str);
+@@ -938,6 +956,8 @@ struct NofMetric {
+         nof_write_ops.serialize(str);
+         nof_read_errors.serialize(str);
+         nof_write_errors.serialize(str);
++        nof_attach_retries.serialize(str);
++        nof_attach_failures.serialize(str);
+     }
+ 
+     std::string summary_metrics() {
+diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
+index 1087580..5a09dae 100644
+--- a/mooncake-store/include/master_service.h
++++ b/mooncake-store/include/master_service.h
+@@ -247,6 +247,17 @@ class MasterService {
+     // quota) for the periodic "VSegment Storage" log line; returns an empty
+     // string when vsegment is disabled.
+     std::string GetVSegmentStorageLogLine() const;
++    // True when vsegment is either disabled or fully initialized and its pool
++    // has formed capacity. False while auto-plan is waiting to publish or the
++    // background init / first reconcile sweep is still running, so /health does
++    // not advertise readiness before writes can succeed.
++    [[nodiscard]] bool IsVSegmentReadyForTraffic() const;
++    // True while vsegment is expected/initializing; PutStart returns the
++    // retryable VSEGMENT_SERVICE_NOT_READY instead of falling back to classic
++    // allocation and failing with NO_AVAILABLE_HANDLE.
++    [[nodiscard]] bool IsVSegmentInitializingForTraffic() const;
++    // Human-readable vsegment init state for health diagnostics.
++    [[nodiscard]] std::string GetVSegmentInitStateName() const;
+     void SetVSegmentService(
+         std::shared_ptr<vsegment::VSegmentService> service) {
+         vsegment_service_ = std::move(service);
+@@ -1647,7 +1658,15 @@ class MasterService {
+         return std::make_unique<metadata::Namespace>(
+             tenant_id, policy_,
+             policy_ == nullptr ? nullptr
+-                               : policy_->OnNamespaceCreated(tenant_id));
++                               : policy_->OnNamespaceCreated(tenant_id),
++            // Memory eviction must also rank memory-medium vsegment replicas.
++            // File completed classic memory replicas and memory-medium vsegment
++            // replicas here; NoF-medium vsegment replicas stay out of this
++            // index (they are reclaimed by the NoF runner).
++            std::make_unique<metadata::LeaseEvictionIndex>(
++                [this](const Replica& replica) {
++                    return IsMemoryEvictionIndexReplica(replica);
++                }));
+     }};
+     MasterStoreBackend weight_backend_{*this};
+     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
+@@ -1713,6 +1732,10 @@ class MasterService {
+         const std::function<bool(const Replica&)>& pred_fn);
+     // True when the replica is a vsegment on a NoF-medium profile.
+     bool IsNoFVSegmentReplica(const Replica& replica) const;
++    // Replica kinds that memory eviction may take and the lease eviction index
++    // therefore files: completed classic memory replicas and completed
++    // memory-medium vsegment replicas (NoF-medium vsegments excluded).
++    bool IsMemoryEvictionIndexReplica(const Replica& replica) const;
+     size_t EraseReplicasWithCacheTotalAccounting(
+         ObjectMetadata& metadata,
+         const std::function<bool(const Replica&)>& pred_fn,
+diff --git a/mooncake-store/include/metadata/lease_eviction_index.h b/mooncake-store/include/metadata/lease_eviction_index.h
+index eea9519..b3d1963 100644
+--- a/mooncake-store/include/metadata/lease_eviction_index.h
++++ b/mooncake-store/include/metadata/lease_eviction_index.h
+@@ -26,6 +26,7 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <limits>
+ #include <map>
+ #include <memory>
+@@ -53,8 +54,14 @@ class LeaseEvictionIndex final : public EvictionIndex {
+    public:
+     static constexpr Clock::duration kBucketWidth =
+         std::chrono::milliseconds(100);
++    // Optional per-replica predicate replacing the default memory-replica
++    // check, so a namespace can also file memory-medium vsegment replicas
++    // (and keep NoF-medium ones out).
++    using ReplicaQualifier = std::function<bool(const Replica&)>;
+ 
+-    LeaseEvictionIndex() : EvictionIndex(/*observes_reads=*/false) {}
++    explicit LeaseEvictionIndex(ReplicaQualifier replica_qualifier = {})
++        : EvictionIndex(/*observes_reads=*/false),
++          replica_qualifier_(std::move(replica_qualifier)) {}
+ 
+     // Whether eviction may ever take memory from `metadata`.
+     [[nodiscard]] static bool Qualifies(const ObjectMetadata& metadata) {
+@@ -64,11 +71,20 @@ class LeaseEvictionIndex final : public EvictionIndex {
+                });
+     }
+ 
++    [[nodiscard]] bool QualifiesForIndex(
++        const ObjectMetadata& metadata) const {
++        if (metadata.IsHardPinned()) return false;
++        if (!replica_qualifier_) return Qualifies(metadata);
++        return metadata.HasReplica([this](const Replica& replica) {
++            return replica_qualifier_(replica);
++        });
++    }
++
+     void OnRead(const route::ReadGuard&) override {}
+ 
+     void OnWrite(const route::WriteGuard& guard) override {
+         route::SlotOwnerState& owner = guard.owner_state();
+-        const bool file = guard.has_object() && Qualifies(guard.metadata());
++        const bool file = guard.has_object() && QualifiesForIndex(guard.metadata());
+         const Rank rank = file ? RankOf(guard.metadata()) : 0;
+         const Lease* const lease =
+             file ? GroupLeaseOf(guard.metadata()) : nullptr;
+@@ -412,6 +428,7 @@ class LeaseEvictionIndex final : public EvictionIndex {
+         }
+     }
+ 
++    const ReplicaQualifier replica_qualifier_;
+     mutable std::mutex mutex_;
+     Buckets buckets_;
+     // Each keyed by the lease it holds. Declared after the buckets, so every
+diff --git a/mooncake-store/include/nof/nvmeof_initiator.h b/mooncake-store/include/nof/nvmeof_initiator.h
+index 28d5319..4a82332 100644
+--- a/mooncake-store/include/nof/nvmeof_initiator.h
++++ b/mooncake-store/include/nof/nvmeof_initiator.h
+@@ -103,6 +103,10 @@ class NVMeoFInitiator {
+     // kInvalidBlockSize on invalid handle.
+     virtual uint32_t GetBlockSize(const NofSegmentHandle* handle) = 0;
+ 
++    // Number of explicit controller-attach retries performed so far
++    // (monotonic, process lifetime). Backends without attach retry return 0.
++    virtual uint64_t AttachRetryCount() const { return 0; }
++
+     // Submit one I/O.
+     //
+     // @pre buffer/byte_offset/byte_length are block-size aligned (interface
+diff --git a/mooncake-store/include/nof/spdk_initiator.h b/mooncake-store/include/nof/spdk_initiator.h
+index 9ccb092..5b29a21 100644
+--- a/mooncake-store/include/nof/spdk_initiator.h
++++ b/mooncake-store/include/nof/spdk_initiator.h
+@@ -23,6 +23,7 @@ class SpdkInitiator : public NVMeoFInitiator {
+     bool ProbeSegment(const std::string& transport_str, uint32_t timeout_ms,
+                       std::string* error_reason) override;
+     uint32_t GetBlockSize(const NofSegmentHandle* handle) override;
++    uint64_t AttachRetryCount() const override;
+     int SubmitIO(NofSegmentHandle* handle, void* buffer, uint64_t byte_offset,
+                  uint64_t byte_length, NofIOOp op,
+                  NofIOAdaptor* adaptor) override;
+diff --git a/mooncake-store/include/rpc_service.h b/mooncake-store/include/rpc_service.h
+index 13ec566..532de74 100644
+--- a/mooncake-store/include/rpc_service.h
++++ b/mooncake-store/include/rpc_service.h
+@@ -442,6 +442,8 @@ class WrappedMasterService {
+     // quota). Forwarded for the periodic VSegment Storage log; empty when
+     // vsegment is disabled.
+     std::string GetVSegmentStorageLogLine() const;
++    bool IsVSegmentReadyForTraffic() const;
++    std::string GetVSegmentInitStateName() const;
+ 
+     // Inter-master allocation forwarding (CVM plan B): allocate memory
+     // replicas in this submaster's locally mounted segments on behalf of a
+diff --git a/mooncake-store/include/transfer_task.h b/mooncake-store/include/transfer_task.h
+index 989a478..3aea91d 100644
+--- a/mooncake-store/include/transfer_task.h
++++ b/mooncake-store/include/transfer_task.h
+@@ -1095,7 +1095,8 @@ class TransferSubmitter {
+      */
+     std::optional<TransferFuture> submitNofOperation(
+         const AllocatedBuffer::Descriptor& handle, void* ptr, size_t size,
+-        const TransferRequest::OpCode op_code);
++        const TransferRequest::OpCode op_code,
++        ErrorCode* error_out = nullptr);
+ 
+     /**
+      * @brief Submit transfer engine operation asynchronously
+diff --git a/mooncake-store/include/types.h b/mooncake-store/include/types.h
+index 855302c..3a7a342 100644
+--- a/mooncake-store/include/types.h
++++ b/mooncake-store/include/types.h
+@@ -408,6 +408,8 @@ enum class ErrorCode : int32_t {
+     TRANSFER_FAIL = -800,  ///< Transfer operation failed.
+     /// Store checksum verification failed.
+     CHECKSUM_MISMATCH = -801,
++    /// NoF transport endpoint could not be attached/opened; transient, retry.
++    NOF_ENDPOINT_UNAVAILABLE = -802,
+ 
+     // RPC errors (Range: -900 to -999)
+     RPC_FAIL = -900,     ///< RPC operation failed.
+diff --git a/mooncake-store/include/vsegment/vsegment_manager.h b/mooncake-store/include/vsegment/vsegment_manager.h
+index e7e8cf3..bc20eb7 100644
+--- a/mooncake-store/include/vsegment/vsegment_manager.h
++++ b/mooncake-store/include/vsegment/vsegment_manager.h
+@@ -139,6 +139,11 @@ struct VSegmentManagerStats {
+     // NoF-medium logical usage (logical_capacity - free_bytes of non-retired
+     // vsegments whose profile required_medium is NoF).
+     uint64_t nof_logical_used_bytes{0};
++    // Memory-medium logical usage (logical_capacity - free_bytes of
++    // non-retired vsegments whose profile required_medium is not NoF).
++    uint64_t memory_logical_used_bytes{0};
++    // Formed logical capacity of non-retired memory-medium vsegments.
++    uint64_t memory_logical_capacity_bytes{0};
+     // Bytes held by in-flight PutStart reservations (part of allocated).
+     uint64_t reserved_bytes{0};
+     size_t preparing{0};
+diff --git a/mooncake-store/include/vsegment/vsegment_metrics.h b/mooncake-store/include/vsegment/vsegment_metrics.h
+index bf6cf8f..4bc119d 100644
+--- a/mooncake-store/include/vsegment/vsegment_metrics.h
++++ b/mooncake-store/include/vsegment/vsegment_metrics.h
+@@ -25,6 +25,8 @@ struct VSegmentGaugeValues {
+     uint64_t formed_capacity_bytes{0};
+     uint64_t formed_free_bytes{0};
+     uint64_t nof_logical_used_bytes{0};
++    uint64_t memory_logical_used_bytes{0};
++    uint64_t memory_logical_capacity_bytes{0};
+     uint64_t reservations{0};
+     uint64_t committed_allocations{0};
+     uint64_t pending_creations{0};
+@@ -61,6 +63,12 @@ class VSegmentMetrics {
+     uint64_t nof_logical_used_bytes() const {
+         return nof_logical_used_bytes_.load();
+     }
++    uint64_t memory_logical_used_bytes() const {
++        return memory_logical_used_bytes_.load();
++    }
++    uint64_t memory_logical_capacity_bytes() const {
++        return memory_logical_capacity_bytes_.load();
++    }
+     // allocated / total_capacity; 0 when no capacity is owned.
+     double used_ratio() const;
+ 
+@@ -75,6 +83,8 @@ class VSegmentMetrics {
+     std::atomic<uint64_t> formed_capacity_bytes_{0};
+     std::atomic<uint64_t> formed_free_bytes_{0};
+     std::atomic<uint64_t> nof_logical_used_bytes_{0};
++    std::atomic<uint64_t> memory_logical_used_bytes_{0};
++    std::atomic<uint64_t> memory_logical_capacity_bytes_{0};
+     std::atomic<uint64_t> reservations_{0};
+     std::atomic<uint64_t> committed_allocations_{0};
+     std::atomic<uint64_t> pending_creations_{0};
+diff --git a/mooncake-store/src/master_admin_service.cpp b/mooncake-store/src/master_admin_service.cpp
+index 4e88d86..4bd5c9b 100644
+--- a/mooncake-store/src/master_admin_service.cpp
++++ b/mooncake-store/src/master_admin_service.cpp
+@@ -363,12 +363,18 @@ bool MasterAdminServer::Start() {
+                 std::vector<std::string> pieces;
+                 if (overview) {
+                     std::ostringstream header;
++                    const bool vsegment_ready =
++                        snapshot.service
++                            ? snapshot.service->IsVSegmentReadyForTraffic()
++                            : true;
+                     header << "role="
+                            << ha::MasterRuntimeRoleToString(snapshot.state)
+                            << ", state="
+                            << ha::MasterRuntimeStateToString(snapshot.state)
+                            << ", service_ready="
+-                           << (snapshot.service_available ? "true" : "false");
++                           << (snapshot.service_available && vsegment_ready
++                                   ? "true"
++                                   : "false");
+                     pieces.push_back(header.str());
+                 }
+                 pieces.push_back(
+@@ -603,9 +609,13 @@ std::string MasterAdminServer::BuildMetricsSummaryText() const {
+     RefreshStorageMetrics();
+     const auto snapshot = SnapshotState();
+     std::ostringstream oss;
++    const bool vsegment_ready =
++        snapshot.service ? snapshot.service->IsVSegmentReadyForTraffic() : true;
++    const bool service_ready = snapshot.service_available && vsegment_ready;
+     oss << "role=" << ha::MasterRuntimeRoleToString(snapshot.state)
+         << ", state=" << ha::MasterRuntimeStateToString(snapshot.state)
+-        << ", service_ready=" << (snapshot.service_available ? "true" : "false")
++        << ", service_ready=" << (service_ready ? "true" : "false")
++        << ", vsegment_ready=" << (vsegment_ready ? "true" : "false")
+         << ", master={" << MasterMetricManager::instance().get_summary_string()
+         << "}, ha={" << HAMetricManager::instance().get_summary_string() << "}";
+     // Skip this section when vsegment is disabled (no writable capacity) to
+@@ -637,11 +647,13 @@ struct HttpHealthResponse {
+     std::string role;
+     std::string ha_state;
+     bool service_ready{false};
++    bool vsegment_ready{false};
++    std::string vsegment_state;
+     std::optional<std::string> leader_address;
+     std::optional<uint64_t> view_version;
+ };
+ YLT_REFL(HttpHealthResponse, status, role, ha_state, service_ready,
+-         leader_address, view_version);
++         vsegment_ready, vsegment_state, leader_address, view_version);
+ 
+ void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
+                                      coro_http::coro_http_response& resp) {
+@@ -650,7 +662,15 @@ void MasterAdminServer::HandleHealth(coro_http::coro_http_request&,
+     payload.status = "ok";
+     payload.role = ha::MasterRuntimeRoleToString(snapshot.state);
+     payload.ha_state = ha::MasterRuntimeStateToString(snapshot.state);
+-    payload.service_ready = snapshot.service_available;
++    // The service plane being active is not enough when vsegment is enabled:
++    // its pool must have published quota and formed writable capacity before
++    // writes can succeed.
++    payload.vsegment_ready =
++        snapshot.service ? snapshot.service->IsVSegmentReadyForTraffic() : true;
++    payload.vsegment_state =
++        snapshot.service ? snapshot.service->GetVSegmentInitStateName()
++                         : "idle";
++    payload.service_ready = snapshot.service_available && payload.vsegment_ready;
+     if (snapshot.leader_view.has_value()) {
+         payload.leader_address = snapshot.leader_view->leader_address;
+         payload.view_version = snapshot.leader_view->view_version;
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index d43e1b6..15b6b31 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -6588,6 +6588,82 @@ bool MasterService::IsNoFVSegmentReplica(const Replica& replica) const {
+                                             descriptor.vsegment_id);
+ }
+ 
++bool MasterService::IsMemoryEvictionIndexReplica(const Replica& replica) const {
++    if (!replica.is_completed()) return false;
++    if (replica.is_memory_replica()) return true;
++    // Memory-medium vsegment extents are memory-pool allocations and are
++    // reclaimed by memory eviction; NoF-medium vsegments belong to the NoF
++    // runner's own scan and stay out of the memory index.
++    return replica.is_vsegment_replica() && !IsNoFVSegmentReplica(replica);
++}
++
++bool MasterService::IsVSegmentReadyForTraffic() const {
++    bool auto_plan_enabled = false;
++    {
++        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
++        auto_plan_enabled = vsegment_auto_plan_policy_.member_count > 0;
++        if (auto_plan_enabled) {
++            if (vsegment_auto_plan_gave_up_) return false;
++            if (!vsegment_auto_plan_published_) return false;
++        }
++    }
++    const auto state = vsegment_init_state_.load(std::memory_order_acquire);
++    if (state == VSegmentInitState::kInProgress) return false;
++    if (state == VSegmentInitState::kIdle) {
++        // Non-etcd/non-vsegment deployments never leave kIdle init mode.
++        return !auto_plan_enabled && vsegment_service_ == nullptr;
++    }
++    if (state == VSegmentInitState::kNoQuota) {
++        return !auto_plan_enabled && vsegment_service_ == nullptr;
++    }
++    // kReady: the service and its first reconcile sweep are published. With a
++    // profile quota configured, require at least one formed vsegment so a
++    // just-started pool is not reported ready before any writable handle
++    // exists.
++    const auto service = vsegment_service_;
++    if (!service) return !auto_plan_enabled;
++    if (service->quota_snapshot().profile_specs.empty()) return true;
++    return vsegment::VSegmentMetrics::Instance().formed_capacity_bytes() > 0;
++}
++
++bool MasterService::IsVSegmentInitializingForTraffic() const {
++    bool auto_plan_enabled = false;
++    {
++        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
++        auto_plan_enabled = vsegment_auto_plan_policy_.member_count > 0;
++        if (auto_plan_enabled && !vsegment_auto_plan_gave_up_ &&
++            !vsegment_auto_plan_published_) {
++            return true;
++        }
++    }
++    const auto state = vsegment_init_state_.load(std::memory_order_acquire);
++    if (state == VSegmentInitState::kInProgress) return true;
++    if (auto_plan_enabled && vsegment_service_ == nullptr) return true;
++    return vsegment_service_ != nullptr &&
++           state != VSegmentInitState::kReady;
++}
++
++std::string MasterService::GetVSegmentInitStateName() const {
++    {
++        std::lock_guard<std::mutex> lock(vsegment_auto_plan_mutex_);
++        if (vsegment_auto_plan_policy_.member_count > 0 &&
++            !vsegment_auto_plan_published_ && !vsegment_auto_plan_gave_up_) {
++            return "auto_plan_pending";
++        }
++    }
++    switch (vsegment_init_state_.load(std::memory_order_acquire)) {
++        case VSegmentInitState::kIdle:
++            return "idle";
++        case VSegmentInitState::kInProgress:
++            return "in_progress";
++        case VSegmentInitState::kReady:
++            return "ready";
++        case VSegmentInitState::kNoQuota:
++            return "no_quota";
++    }
++    return "unknown";
++}
++
+ size_t MasterService::EraseReplicasWithCacheTotalAccounting(
+     ObjectMetadata& metadata,
+     const std::function<bool(const Replica&)>& pred_fn,
+@@ -10661,6 +10737,14 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
+     if (!plan) {
+         return tl::make_unexpected(plan.error());
+     }
++    if (IsVSegmentInitializingForTraffic()) {
++        // VSegment is configured but its pool is not ready yet. Falling back
++        // to classic allocation here fails with NO_AVAILABLE_HANDLE(-200),
++        // which looks like a permanent capacity error; return the retryable
++        // VSEGMENT_SERVICE_NOT_READY instead.
++        LOG(INFO) << "PutStart deferred: vsegment pool initializing, key=" << key;
++        return tl::make_unexpected(ErrorCode::VSEGMENT_SERVICE_NOT_READY);
++    }
+     if (auto routed =
+             RouteWriteStartToSlotOwner("PutStart", /*upsert=*/false, client_id,
+                                        object_id, slice_length, config)) {
+@@ -15484,13 +15568,37 @@ void MasterService::EvictionThreadFunc() {
+         }
+ 
+         const auto now = std::chrono::system_clock::now();
+-        double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
++        // Memory pool usage covers two disjoint accounting paths: classic
++        // memory replicas (segment allocator tracker) and memory-medium
++        // vsegment extents (which allocate directly from carved segments and
++        // are invisible to the classic allocator). Compare each against its
++        // own capacity and take the higher ratio so a full vsegment profile
++        // triggers the same memory watermark.
++        const auto memory_usage = segment_manager_.GetMemoryUsage();
++        const auto& vsegment_metrics = vsegment::VSegmentMetrics::Instance();
++        const uint64_t vsegment_memory_used =
++            vsegment_metrics.memory_logical_used_bytes();
++        const uint64_t vsegment_memory_capacity =
++            vsegment_metrics.memory_logical_capacity_bytes();
++        const double classic_memory_ratio = memory_usage.used_ratio();
++        const double vsegment_memory_ratio =
++            vsegment_memory_capacity > 0
++                ? static_cast<double>(vsegment_memory_used) /
++                      static_cast<double>(vsegment_memory_capacity)
++                : 0.0;
++        const double used_ratio =
++            std::max(classic_memory_ratio, vsegment_memory_ratio);
+         if (used_ratio > eviction_high_watermark_ratio_ ||
+             (need_mem_eviction_ && eviction_ratio_ > 0.0)) {
+             LOG(INFO) << "[EVICT-TRIGGER] memory_ratio=" << used_ratio
+                       << " high_watermark=" << eviction_high_watermark_ratio_
+                       << " need_mem_eviction=" << need_mem_eviction_
+-                      << " eviction_ratio=" << eviction_ratio_;
++                      << " eviction_ratio=" << eviction_ratio_
++                      << " classic_memory_ratio=" << classic_memory_ratio
++                      << " vsegment_memory_ratio=" << vsegment_memory_ratio
++                      << " vsegment_memory_used=" << vsegment_memory_used
++                      << " vsegment_memory_capacity="
++                      << vsegment_memory_capacity;
+             double evict_ratio_target = std::max(
+                 eviction_ratio_,
+                 used_ratio - eviction_high_watermark_ratio_ + eviction_ratio_);
+@@ -16150,7 +16258,11 @@ void MasterService::BatchEvict(double evict_ratio_target,
+         metrics.inc_eviction_fail();
+         metrics.inc_mem_eviction_fail();
+     }
+-
++    // Released memory vsegment extents must be visible to the next watermark
++    // sample immediately, not after the periodic metrics-throttle window.
++    if (vsegment_service_) {
++        vsegment_service_->RefreshMetrics(true);
++    }
+     }
+ 
+ eviction::Report MasterService::NoFEviction::Run(double evict_ratio_target,
+@@ -16468,6 +16580,9 @@ uint64_t MasterService::CurrentNoFCapacityBytesForEviction() {
+         uint64_t mounted_quota_capacity = 0;
+         const auto& quota_snapshot = vsegment_service_->quota_snapshot();
+         for (const auto& quota : quota_snapshot.quotas) {
++            // Capacity of the NoF pool only: memory-profile quota extents back
++            // memory-medium vsegments and must not dilute the NoF watermark.
++            if (!vsegment_service_->IsNoFProfile(quota.profile_name)) continue;
+             for (const auto& extent : quota.extents) {
+                 quota_capacity += extent.length;
+                 if (mounted_segment_ids.contains(extent.segment_id)) {
+diff --git a/mooncake-store/src/nof/spdk_initiator.cpp b/mooncake-store/src/nof/spdk_initiator.cpp
+index a0313b3..3d45bb4 100644
+--- a/mooncake-store/src/nof/spdk_initiator.cpp
++++ b/mooncake-store/src/nof/spdk_initiator.cpp
+@@ -516,11 +516,34 @@ class SpdkInitiator::Impl {
+             // Connect OUTSIDE the mutex: spdk_nvme_probe may block for
+             // seconds and would stall first-time opens of other endpoints.
+             auto new_info = std::make_unique<ctrlr_info>();
+-            const int rc = ConnectController(&tr.trid, new_info.get());
++            // The first controller attach on a fresh client process can hit a
++            // transient URMA qpair capsule error (EIO/err=-5). Retry once so a
++            // single first-connect glitch does not surface to the caller; the
++            // retry itself is counted for operators.
++            constexpr int kMaxAttachAttempts = 2;
++            constexpr auto kAttachRetryDelay = std::chrono::milliseconds(100);
++            int rc = 0;
++            for (int attempt = 1; attempt <= kMaxAttachAttempts; ++attempt) {
++                rc = ConnectController(&tr.trid, new_info.get());
++                if (rc == 0 && new_info->ctrlr != nullptr) {
++                    break;
++                }
++                LOG(WARNING) << "Failed to attach NoF controller endpoint="
++                             << tr_str << " rc=" << rc
++                             << " ctrlr=" << new_info->ctrlr
++                             << " attempt=" << attempt << "/"
++                             << kMaxAttachAttempts;
++                if (attempt < kMaxAttachAttempts) {
++                    attach_retry_count_.fetch_add(1, std::memory_order_relaxed);
++                    std::this_thread::sleep_for(kAttachRetryDelay);
++                }
++            }
+             if (rc != 0 || new_info->ctrlr == nullptr) {
+                 LOG(ERROR) << "Failed to attach NoF controller endpoint="
+                            << tr_str << " rc=" << rc
+-                           << " ctrlr=" << new_info->ctrlr;
++                           << " ctrlr=" << new_info->ctrlr
++                           << " after_retries="
++                           << (kMaxAttachAttempts - 1);
+                 return nullptr;
+             }
+             bool detach_duplicate = false;
+@@ -592,6 +615,10 @@ class SpdkInitiator::Impl {
+         return seg_handle;
+     }
+ 
++    uint64_t AttachRetryCount() const {
++        return attach_retry_count_.load(std::memory_order_relaxed);
++    }
++
+     uint32_t GetBlockSize(const NofSegmentHandle* handle) {
+         if (!handle || !handle->ns) {
+             return kInvalidBlockSize;
+@@ -1256,6 +1283,7 @@ class SpdkInitiator::Impl {
+     std::mutex env_mutex_;
+     std::map<std::string, std::unique_ptr<ctrlr_info>> connected_ctrlrs_;
+     std::mutex ctrlrs_mutex_;
++    std::atomic<uint64_t> attach_retry_count_{0};
+     std::map<std::string, std::unique_ptr<ProbeBuffer>> probe_buffers_;
+     std::mutex probe_buffers_mutex_;
+     NofProbeContextPool probe_pool_;
+@@ -1287,6 +1315,10 @@ bool SpdkInitiator::ProbeSegment(const std::string& tr_str, uint32_t timeout_ms,
+     return impl_->ProbeSegment(tr_str, timeout_ms, error_reason);
+ }
+ 
++uint64_t SpdkInitiator::AttachRetryCount() const {
++    return impl_->AttachRetryCount();
++}
++
+ uint32_t SpdkInitiator::GetBlockSize(const NofSegmentHandle* handle) {
+     return impl_->GetBlockSize(handle);
+ }
+diff --git a/mooncake-store/src/rpc_service.cpp b/mooncake-store/src/rpc_service.cpp
+index 9dbc789..3f7c145 100644
+--- a/mooncake-store/src/rpc_service.cpp
++++ b/mooncake-store/src/rpc_service.cpp
+@@ -2513,6 +2513,14 @@ std::string WrappedMasterService::GetVSegmentStorageLogLine() const {
+     return master_service_.GetVSegmentStorageLogLine();
+ }
+ 
++bool WrappedMasterService::IsVSegmentReadyForTraffic() const {
++    return master_service_.IsVSegmentReadyForTraffic();
++}
++
++std::string WrappedMasterService::GetVSegmentInitStateName() const {
++    return master_service_.GetVSegmentInitStateName();
++}
++
+ tl::expected<InterMasterHandshakeResponse, ErrorCode>
+ WrappedMasterService::InterMasterHandshake() {
+     return execute_rpc(
+diff --git a/mooncake-store/src/transfer_task.cpp b/mooncake-store/src/transfer_task.cpp
+index 7c2fc6e..a0ee1a3 100644
+--- a/mooncake-store/src/transfer_task.cpp
++++ b/mooncake-store/src/transfer_task.cpp
+@@ -2179,6 +2179,10 @@ class VSegmentNoFOperationState final : public OperationState {
+    public:
+     std::vector<TransferFuture> children;
+     bool submission_failed{false};
++    // Submission failures carry the retryable availability error rather than
++    // INVALID_PARAMS: a failed first-time controller attach / open is a
++    // transient transport condition, not a malformed request.
++    ErrorCode submission_error{ErrorCode::TRANSFER_FAIL};
+ 
+     bool is_completed() override {
+         for (const auto& child : children) {
+@@ -2191,8 +2195,7 @@ class VSegmentNoFOperationState final : public OperationState {
+     void wait_for_completion() override {
+         std::lock_guard<std::mutex> lock(mutex_);
+         if (result_) return;
+-        auto error =
+-            submission_failed ? ErrorCode::INVALID_PARAMS : ErrorCode::OK;
++        auto error = submission_failed ? submission_error : ErrorCode::OK;
+         for (auto& child : children) {
+             const auto child_error = child.get();
+             if (child_error != ErrorCode::OK) error = child_error;
+@@ -2239,12 +2242,14 @@ std::optional<TransferFuture> TransferSubmitter::submitVSegment(
+             handle.transport_endpoint_ = request.endpoint;
+             handle.buffer_address_ = request.transfer.physical_offset;
+             handle.size_ = end;
++            ErrorCode submit_error = ErrorCode::TRANSFER_FAIL;
+             auto child = submitNofOperation(
+                 handle,
+                 reinterpret_cast<void*>(request.transfer.client_address),
+-                request.transfer.length, op_code);
++                request.transfer.length, op_code, &submit_error);
+             if (!child) {
+                 state->submission_failed = true;
++                state->submission_error = submit_error;
+                 break;
+             }
+             state->children.push_back(std::move(*child));
+@@ -3315,12 +3320,16 @@ std::optional<TransferFuture> TransferSubmitter::submitRangeWrite(
+ 
+ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
+     const AllocatedBuffer::Descriptor& handle, void* ptr, size_t size,
+-    const TransferRequest::OpCode op_code) {
++    const TransferRequest::OpCode op_code, ErrorCode* error_out) {
++    auto set_error = [error_out](ErrorCode code) {
++        if (error_out != nullptr) *error_out = code;
++    };
+     if (!nof_pool_) {
+         // Runtime form of the former "NoF transfer requested while USE_NOF
+         // is disabled" error.
+         LOG(ERROR) << "NoF transfer requested but NoF is unavailable "
+                       "(no initiator in this process)";
++        set_error(ErrorCode::TRANSFER_FAIL);
+         return std::nullopt;
+     }
+     if (handle.transport_endpoint_.empty() || handle.size_ < size) {
+@@ -3328,14 +3337,23 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
+                    << handle.transport_endpoint_
+                    << ", buffer_size=" << handle.size_
+                    << ", request_size=" << size;
++        set_error(ErrorCode::INVALID_PARAMS);
+         return std::nullopt;
+     }
+ 
++    const uint64_t attach_retries_before = nof_initiator_->AttachRetryCount();
+     NofSegmentHandle* seg_handle =
+         nof_initiator_->OpenSegment(handle.transport_endpoint_);
++    const uint64_t attach_retries_after = nof_initiator_->AttachRetryCount();
++    if (nof_metric_ != nullptr && attach_retries_after > attach_retries_before) {
++        nof_metric_->RecordAttachRetries(attach_retries_after -
++                                         attach_retries_before);
++    }
+     if (!seg_handle) {
++        if (nof_metric_ != nullptr) nof_metric_->RecordAttachFailure();
+         LOG(ERROR) << "Failed to open NoF segment endpoint="
+                    << handle.transport_endpoint_;
++        set_error(ErrorCode::NOF_ENDPOINT_UNAVAILABLE);
+         return std::nullopt;
+     }
+ 
+@@ -3351,6 +3369,7 @@ std::optional<TransferFuture> TransferSubmitter::submitNofOperation(
+         LOG(ERROR) << "NoF request offset=" << handle.buffer_address_
+                    << ", ptr=" << ptr << ", size=" << size
+                    << " is not aligned to block size " << block_size;
++        set_error(ErrorCode::INVALID_PARAMS);
+         return std::nullopt;
+     }
+ 
+diff --git a/mooncake-store/src/types.cpp b/mooncake-store/src/types.cpp
+index 555d8a1..9cfeb8a 100644
+--- a/mooncake-store/src/types.cpp
++++ b/mooncake-store/src/types.cpp
+@@ -45,6 +45,7 @@ const std::string& toString(ErrorCode errorCode) noexcept {
+         {ErrorCode::PROMOTION_ALREADY_EXISTS, "PROMOTION_ALREADY_EXISTS"},
+         {ErrorCode::TRANSFER_FAIL, "TRANSFER_FAIL"},
+         {ErrorCode::CHECKSUM_MISMATCH, "CHECKSUM_MISMATCH"},
++        {ErrorCode::NOF_ENDPOINT_UNAVAILABLE, "NOF_ENDPOINT_UNAVAILABLE"},
+         {ErrorCode::RPC_FAIL, "RPC_FAIL"},
+         {ErrorCode::RPC_TIMEOUT, "RPC_TIMEOUT"},
+         {ErrorCode::ETCD_OPERATION_ERROR, "ETCD_OPERATION_ERROR"},
+diff --git a/mooncake-store/src/vsegment/vsegment_manager.cpp b/mooncake-store/src/vsegment/vsegment_manager.cpp
+index 80bb3db..6d05de5 100644
+--- a/mooncake-store/src/vsegment/vsegment_manager.cpp
++++ b/mooncake-store/src/vsegment/vsegment_manager.cpp
+@@ -1342,6 +1342,11 @@ VSegmentManagerStats VSegmentManager::Stats() const {
+                 IsNoFMedium(profile->second.required_medium)) {
+                 stats.nof_logical_used_bytes +=
+                     managed.view.logical_capacity - free_bytes;
++            } else {
++                stats.memory_logical_used_bytes +=
++                    managed.view.logical_capacity - free_bytes;
++                stats.memory_logical_capacity_bytes +=
++                    managed.view.logical_capacity;
+             }
+             stats.reserved_bytes += managed.logical_allocator->ReservedBytes();
+             stats.reservations +=
+diff --git a/mooncake-store/src/vsegment/vsegment_metrics.cpp b/mooncake-store/src/vsegment/vsegment_metrics.cpp
+index 4f853e4..55e05b7 100644
+--- a/mooncake-store/src/vsegment/vsegment_metrics.cpp
++++ b/mooncake-store/src/vsegment/vsegment_metrics.cpp
+@@ -19,6 +19,9 @@ void VSegmentMetrics::SetGauges(const VSegmentGaugeValues& values) {
+     formed_capacity_bytes_.store(values.formed_capacity_bytes);
+     formed_free_bytes_.store(values.formed_free_bytes);
+     nof_logical_used_bytes_.store(values.nof_logical_used_bytes);
++    memory_logical_used_bytes_.store(values.memory_logical_used_bytes);
++    memory_logical_capacity_bytes_.store(
++        values.memory_logical_capacity_bytes);
+     reservations_.store(values.reservations);
+     committed_allocations_.store(values.committed_allocations);
+     pending_creations_.store(values.pending_creations);
+@@ -78,6 +81,16 @@ std::string VSegmentMetrics::Serialize() const {
+         << "# TYPE mooncake_vsegment_nof_logical_used_bytes gauge\n"
+         << "mooncake_vsegment_nof_logical_used_bytes "
+         << nof_logical_used_bytes_.load() << '\n'
++        << "# HELP mooncake_vsegment_memory_logical_used_bytes Logical bytes "
++           "used by memory-medium VSegments\n"
++        << "# TYPE mooncake_vsegment_memory_logical_used_bytes gauge\n"
++        << "mooncake_vsegment_memory_logical_used_bytes "
++        << memory_logical_used_bytes_.load() << '\n'
++        << "# HELP mooncake_vsegment_memory_logical_capacity_bytes Formed "
++           "logical capacity of memory-medium VSegments\n"
++        << "# TYPE mooncake_vsegment_memory_logical_capacity_bytes gauge\n"
++        << "mooncake_vsegment_memory_logical_capacity_bytes "
++        << memory_logical_capacity_bytes_.load() << '\n'
+         << "# HELP mooncake_vsegment_reservations In-flight PutStart "
+            "reservations\n"
+         << "# TYPE mooncake_vsegment_reservations gauge\n"
+diff --git a/mooncake-store/src/vsegment/vsegment_service.cpp b/mooncake-store/src/vsegment/vsegment_service.cpp
+index 878c73f..19fc4fc 100644
+--- a/mooncake-store/src/vsegment/vsegment_service.cpp
++++ b/mooncake-store/src/vsegment/vsegment_service.cpp
+@@ -135,6 +135,9 @@ void VSegmentService::RefreshMetrics(bool force) {
+         values.formed_capacity_bytes += stats.logical_capacity_bytes;
+         values.formed_free_bytes += stats.logical_free_bytes;
+         values.nof_logical_used_bytes += stats.nof_logical_used_bytes;
++        values.memory_logical_used_bytes += stats.memory_logical_used_bytes;
++        values.memory_logical_capacity_bytes +=
++            stats.memory_logical_capacity_bytes;
+         values.allocated_bytes += allocated;
+         values.reserved_bytes += stats.reserved_bytes;
+         // Clamp per manager before summing so one Partition cannot mask
+diff --git a/mooncake-store/tests/CMakeLists.txt b/mooncake-store/tests/CMakeLists.txt
+index ad4bdaf..c97c3b2 100644
+--- a/mooncake-store/tests/CMakeLists.txt
++++ b/mooncake-store/tests/CMakeLists.txt
+@@ -1,5 +1,19 @@
+ set(MOONCAKE_STORE_TESTS_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+ 
++# In static builds mooncake_nof_spdk (a PRIVATE dependency of mooncake_store)
++# references device/accelerator symbols defined in mooncake_store, forming a
++# link-order cycle. GNU/Clang linkers resolve it with a rescanning link group.
++function(mooncake_add_nof_link_group target)
++  if(NOT BUILD_SHARED_LIBS
++     AND TARGET mooncake_nof_spdk
++     AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.24
++     AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++    target_link_libraries(
++      ${target}
++      PUBLIC "$<LINK_GROUP:RESCAN,mooncake_store,mooncake_nof_spdk>")
++  endif()
++endfunction()
++
+ add_executable(store_diagnostics_test store_diagnostics_test.cpp)
+ target_include_directories(store_diagnostics_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+ target_link_libraries(store_diagnostics_test PRIVATE mooncake_common gtest gtest_main pthread)
+@@ -22,6 +36,7 @@ function(add_store_test name)
+            gtest
+            gtest_main
+            pthread)
++  mooncake_add_nof_link_group(${name})
+   add_test(NAME ${name} COMMAND ${name})
+ endfunction()
+ 
+@@ -60,6 +75,7 @@ function(add_ha_test name)
+            gtest
+            gtest_main
+            pthread)
++  mooncake_add_nof_link_group(${name})
+   add_test(NAME ${name} COMMAND ${name})
+ endfunction()
+ 
+-- 
+2.54.0.windows.1
+

@@ -19799,3 +19799,18 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 ## 5. 边界
 
 - 新集群；不改代码/参数；etcd 8MiB；不碰旧集群/生产。
+
+---
+
+# NOF-259 BLOCK 与修复（2026-12-18 BLOCK · 2026-12-21 修复 `238e1f3`）
+
+> **BLOCK NOF-259 摘要**：A 水位正面触发通过（默认 0.90 触发 8 轮淘汰 465 键回落 0.856；非默认 0.80 触发 7 轮淘汰 418 键回落 0.761，公式一致、verify 0 mismatch、重启不淘汰）；B 冷启动发现 B-1 master `/health service_ready=true` 早于 vsegment pool ready 约 20s（窗口内写 `-200 NO_AVAILABLE_HANDLE`）；B-2 客户端 URMA 首次 attach err=-5 上抛为 `-600 INVALID_PARAMS`/`vsegment_fail`；C1 `vsegment_test`/`master_service_test` 链接失败（`libmooncake_nof_spdk.a` 引用 `GetAcceleratorRegistry`/`RuntimeAccelerator::Devices`，静态库顺序成环）；C2 混合集群（2×8GiB memory + 2×20GiB NoF）写满内存 profile 后 `need_mem_eviction=1` 但 `eviction_base=0`/`memory_ratio=0`，永久 `VSEGMENT_STATIC_QUOTA_INSUFFICIENT`（根因：LeaseEvictionIndex 只归档 classic memory replica；内存水位只读经典 allocator；混合 quota 56GiB 被错误计入 NoF 容量分母）；另：清理 vseg_nof262 时误杀 NOF-241 内存段 provider（client_id `7298416713257883830-3215816493404552600`，脚本 `/tmp/nof241_seg_providers.sh`），NOF-241 master 卸载该段并删除 descriptor，etcd kv md5 `dec79fa52e9727dcaa5ad2501e434836(11129B)` → `3f587514ca27e6cc671d8815c56c3617(10436B)`，master/etcd 仍存活。
+>
+> **修复提交 `238e1f3`（补丁 `patches/nof259_fix_readiness_retry_memevict.patch`，42,598 B）**：
+> - B-1：`MasterService::IsVSegmentReadyForTraffic()/IsVSegmentInitializingForTraffic()/GetVSegmentInitStateName()`；`/health` 增加 `vsegment_ready`、`vsegment_state`，`service_ready = service_available && vsegment_ready`；初始化窗口 PutStart 返回可重试 `VSEGMENT_SERVICE_NOT_READY(-106)`，不再回退经典分配返回 -200。
+> - B-2：新增 `ErrorCode::NOF_ENDPOINT_UNAVAILABLE=-802`；`VSegmentNoFOperationState` 提交失败按真实错误（endpoint 不可用→-802，参数错误→-600）；`SpdkInitiator::OpenSegment` attach 失败显式重试 1 次（100ms，日志 `attempt=1/2`）；NofMetric 新增 `mooncake_nof_attach_retries_total`、`mooncake_nof_attach_failures_total`，由 `submitNofOperation` 上报。
+> - C-2：`LeaseEvictionIndex` 支持注入副本判定；MasterService 命名空间注入判定，将完成态 memory replica 与完成态非 NoF-medium vsegment replica 归档进内存索引（NoF-medium 不进入）；`VSegmentManagerStats/VSegmentGaugeValues/VSegmentMetrics` 新增 `memory_logical_used_bytes`、`memory_logical_capacity_bytes` 及 Prometheus 指标 `mooncake_vsegment_memory_logical_used_bytes`、`mooncake_vsegment_memory_logical_capacity_bytes`；淘汰线程内存水位取 `max(classic used/capacity, vsegment_memory_used/formed_capacity)`，`[EVICT-TRIGGER]` 增字段 `classic_memory_ratio`、`vsegment_memory_ratio`、`vsegment_memory_used`、`vsegment_memory_capacity`；`BatchEvict` 结束强制 `RefreshMetrics(true)`；`CurrentNoFCapacityBytesForEviction()` 仅统计 NoF profile 配额（修复混合介质分母 56GiB vs 40GiB）。
+> - C-1：`tests/CMakeLists.txt` 新增 `mooncake_add_nof_link_group()`，在静态构建/GNU|Clang/CMake>=3.24 时对 `mooncake_store` 与 `mooncake_nof_spdk` 使用 `$<LINK_GROUP:RESCAN,...>`。
+> - 测试侧需给 bench 增加 `--vsegment_profile_name`（写入 `ReplicateConfig.vsegment_profile_name`）做介质定向。
+>
+> **后续**：已派 `NOF-261`（`taskbooks/NOF-261.md`，seq=16）给测试 agent：先恢复 NOF-241（重跑 provider 脚本、记录新基线，原 md5 不可逆需如实记录），再按修复后代码复验 C1/B-1/B-2/C-2，随后继续 NOF-260。rebase 到 yy `supercache-snapshot-nof @ 55c8a0c` 与 PR-A/PR-B 待回归通过后进行。
