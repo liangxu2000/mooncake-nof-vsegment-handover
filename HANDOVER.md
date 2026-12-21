@@ -19813,7 +19813,7 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 > - C-1：`tests/CMakeLists.txt` 新增 `mooncake_add_nof_link_group()`，在静态构建/GNU|Clang/CMake>=3.24 时对 `mooncake_store` 与 `mooncake_nof_spdk` 使用 `$<LINK_GROUP:RESCAN,...>`。
 > - 测试侧需给 bench 增加 `--vsegment_profile_name`（写入 `ReplicateConfig.vsegment_profile_name`）做介质定向。
 >
-> **后续**：已派 `NOF-261`（`taskbooks/NOF-261.md`，seq=16）给测试 agent：先恢复 NOF-241（重跑 provider 脚本、记录新基线，原 md5 不可逆需如实记录），再按修复后代码复验 C1/B-1/B-2/C-2，随后继续 NOF-260。rebase 到 yy `supercache-snapshot-nof @ 55c8a0c` 与 PR-A/PR-B 待回归通过后进行。
+> **后续**：已派 `NOF-261`（`taskbooks/NOF-261.md`，seq=16）给测试 agent：先恢复 NOF-241（重跑 provider 脚本、记录新基线，原 md5 不可逆需如实记录），再按修复后代码复验 C1/B-1/B-2/C-2，随后继续 NOF-260。rebase 到 yy `supercache-snapshot-nof @ 55c8a0c` 与 PR1/PR2 待回归通过后进行。
 >
 > **NOF-261 回执摘要（2026-12-21，基线 `238e1f3`，cmake 3.31.12，master md5 `625d61b5b861a596a3dd1078e531f45d`）**：
 > - **§1 NOF-241 已恢复**：按 `/tmp/nof241_seg_providers.sh` 原参数重启 2 个内存 provider（50181/50182），master 重新注册/挂载；旧 etcd 基线 `dec79fa5…` 不可逆，新基线 28 keys（--print-value-only dump md5 `ae26988c6f3170f6c5c1f85778a9314a`）；health serving、VSegment enabled=1、写 4/4 ok；node3 4420 未动。
@@ -19851,4 +19851,4 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 > - **E B-B soak 通过**：E1 RAID0 NoF-only 3 轮×18,000 键×4MiB=54,000 键=216GiB=**5.27×池**（失败 18/12/23 均为 -1401/-105 瞬态，无 -802 恶化；r1/r2 lost 0；r3 重启后水位淘汰 14 轮/875 键/3.67GB、release_failure 0、未抽干；verify mismatch 全 0；rss_master 127→196→203→194MB、etcd_dir 128→190→285MB、master_log 120MB；无 livelock、release_failure_total=0）；E2 独立 SSD 22 成员 2 轮×16,000 键=32,000 键=128GiB=**3.13×池**（22/22 注册，重启 reuse_existing=22，r1/r2 lost 0，verify mismatch 0，r2 重启后水位淘汰 0 轮；rss_master 207→258→249MB）。观察同 B：重启前 >0.90 时重启后水位回收属正常。
 > - **F 剩余项**：F1 key 级删除混合集群实测通过（单删 40 键 rc=0、批删 40 键 rc=0、release_success 80、nof_logical_used→0、committed→0、release_failure 0；NoF-only 受 replica_num/nof_replica_num 接口约束不可用，strict 校验失败属预期）；F2 soft-pin 两阶段 / F3 managed group 跳过：bench 无构造入口，仅源码核查（`NoFBatchEvict` no_soft/soft 分阶段、`Policy::Decide` kSoftPinned/kDeferred、`IsManagedGroup` 跳过/kExternalEvict），语义符合预期但**未运行时实测**；F4 可选 -106 窗口未构造（-200=0）。
 > - **G 收尾合规通过**：隔离环境全停；NOF-241 未动（master 2251138、etcd 512581、providers 50181/50182、health serving、28 keys、4 objects 同基线）；node3 4420/4422 保留；/dev/hugepages 与 hugepages 状态记录。
-> - **结论**：NOF-262 修复（FI-4/A2）经 NOF-263 实测通过；NOF-260 补强 A–G 闭环（F2/F3 为源码核查、F4 可选项未验证）；单 master 范围内淘汰验收充分。下一步：rebase 到 yy `supercache-snapshot-nof @ 55c8a0c` 并准备 PR-A/PR-B；HA/standby/多 master 仍待用户确认是否另派任务。
+> - **结论**：NOF-262 修复（FI-4/A2）经 NOF-263 实测通过；NOF-260 补强 A–G 闭环（F2/F3 为源码核查、F4 可选项未验证）；单 master 范围内淘汰验收充分。下一步：rebase 到 yy `supercache-snapshot-nof @ 55c8a0c` 并准备 PR1/PR2；HA/standby/多 master 仍待用户确认是否另派任务。
