@@ -1,0 +1,148 @@
+From cb69d44d64a0086dd35ebc4c2a060dcd0c63fb50 Mon Sep 17 00:00:00 2001
+From: liangxu <liangxu25@huawei.com>
+Date: Mon, 21 Dec 2026 17:21:02 +0800
+Subject: [PATCH] fix(nof): preserve descriptor on heartbeat unmount and heal
+ invalid endpoints
+
+---
+ mooncake-store/include/master_service.h       |  6 ++-
+ mooncake-store/src/master_service.cpp         | 54 +++++++++++++++++--
+ .../src/vsegment/vsegment_service.cpp         |  5 ++
+ 3 files changed, 61 insertions(+), 4 deletions(-)
+
+diff --git a/mooncake-store/include/master_service.h b/mooncake-store/include/master_service.h
+index 5a09dae..94e788f 100644
+--- a/mooncake-store/include/master_service.h
++++ b/mooncake-store/include/master_service.h
+@@ -2778,7 +2778,11 @@ class MasterService {
+     // NoF 段挂载后发布中立描述符 + 挂载记录（medium="NoF"），使 planner 能发现
+     // 并生成 NoF profile/quota（NOF-246 结论 A）。
+     void PublishNoFSegmentOwnerForCvm(const NoFSegment& segment);
+-    void RemoveSegmentOwnerForCvm(const UUID& segment_id);
++    // keep_descriptor=true：仅删除本 master 的挂载记录，保留 etcd 中立描述符。
++    // 供 NoF 心跳卸载使用：vsegment quota snapshot 以 segment_id 固定引用物理段，
++    // 恢复重注册需按 te_endpoint 复用旧 descriptor id 才能与快照对齐。
++    void RemoveSegmentOwnerForCvm(const UUID& segment_id,
++                                  bool keep_descriptor = false);
+     // 方案一 A（代际替换）：worker 每次进程启动都以新 client_id 重挂段。
+     // stale_evict_thread_ drain 时调用本方法（MountSegment 尾部经
+     // EnqueueStaleGenerationEvict 异步入队，见下方），在「同 segment_name
+diff --git a/mooncake-store/src/master_service.cpp b/mooncake-store/src/master_service.cpp
+index 15b6b31..7371e1f 100644
+--- a/mooncake-store/src/master_service.cpp
++++ b/mooncake-store/src/master_service.cpp
+@@ -4595,7 +4595,8 @@ void MasterService::PublishNoFSegmentOwnerForCvm(const NoFSegment& segment) {
+     }
+ }
+ 
+-void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id) {
++void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id,
++                                             bool keep_descriptor) {
+     if (!enable_ha_ || ha_backend_type_ != "etcd" || master_id_.empty() ||
+         cluster_id_.empty()) {
+         return;
+@@ -4615,6 +4616,14 @@ void MasterService::RemoveSegmentOwnerForCvm(const UUID& segment_id) {
+         return;
+     }
+ 
++    if (keep_descriptor) {
++        LOG(INFO) << "RemoveSegmentOwnerForCvm kept descriptor "
++                     "(heartbeat unmount; segment_id pinned by vsegment quota): "
++                     "segment="
++                  << id << " master=" << master_id_;
++        return;
++    }
++
+     // 感知「是否还有其他 master 挂载」：全量扫描 snapshot/*/segments/，过滤
+     // 出 segment_id == id 且 master_id != 本机 的挂载记录。
+     std::vector<std::pair<std::string, cvm::MountEntry>> mounts;
+@@ -5239,7 +5248,7 @@ std::optional<std::string> MasterService::ResolveSlotOwnerMasterId(
+ #else
+ void MasterService::PublishSegmentOwnerForCvm(const Segment&) {}
+ void MasterService::PublishNoFSegmentOwnerForCvm(const NoFSegment&) {}
+-void MasterService::RemoveSegmentOwnerForCvm(const UUID&) {}
++void MasterService::RemoveSegmentOwnerForCvm(const UUID&, bool) {}
+ void MasterService::EvictStaleGenerationForHost(const Segment&, const UUID&) {}
+ void MasterService::EnqueueStaleGenerationEvict(const Segment&, const UUID&) {}
+ void MasterService::StaleEvictThreadFunc() {}
+@@ -5750,6 +5759,16 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
+         // SEGMENT_ALREADY_EXISTS 按幂等成功；继续发布描述符，覆盖降级期间
+         // 可能缺失的 etcd 记录。
+     }
++    // 与 MountSegment 对称：NoF 段（重）挂成功即清除该段的运行时 invalid
++    // 报告（endpoint/name/segment_id 三形式），避免瞬态传输错误长期阻碍
++    // 新 vsegment 分配。
++    {
++        std::lock_guard<std::shared_mutex> invalid_lock(
++            invalid_endpoints_mutex_);
++        invalid_replica_endpoints_.erase(effective_segment.te_endpoint);
++        invalid_replica_endpoints_.erase(effective_segment.name);
++        invalid_replica_endpoints_.erase(UuidToString(effective_segment.id));
++    }
+     PublishNoFSegmentOwnerForCvm(effective_segment);
+     InvalidateVSegmentLayoutCache();
+     NoteVSegmentMountActivity();
+@@ -16806,7 +16825,11 @@ bool MasterService::TryUnmountNoFSegmentByHeartbeat(
+         std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
+         nof_heartbeat_states_.erase(snapshot.segment_id);
+     }
+-    RemoveSegmentOwnerForCvm(snapshot.segment_id);
++    // 保留 etcd descriptor：vsegment quota snapshot 以旧 segment_id 固定
++    // 引用该物理段；恢复后 nof_register 按 te_endpoint 复用旧 id 才能与
++    // 快照对齐，否则全部 NoF vsegment 成员解析失败（SEGMENT_NOT_FOUND）。
++    RemoveSegmentOwnerForCvm(snapshot.segment_id,
++                             /*keep_descriptor=*/true);
+     InvalidateVSegmentLayoutCache();
+     MasterMetricManager::instance()
+         .inc_nof_segments_unmounted_by_heartbeat_total();
+@@ -16928,6 +16951,31 @@ void MasterService::NofHeartbeatThreadFunc() {
+                         success_time + nof_heartbeat_interval_sec_;
+                 }
+             }
++            // 探测成功证明端点可达：清除运行时 invalid-endpoint 报告中该段的
++            // 三种形式（endpoint/name/segment_id），避免瞬态传输错误把物理段
++            // 永久排除在新 vsegment 分配之外（池无法扩容到水位线）。
++            {
++                std::lock_guard<std::shared_mutex> invalid_lock(
++                    invalid_endpoints_mutex_);
++                const std::string segment_id_str =
++                    UuidToString(probe_target->segment_id);
++                size_t cleared = invalid_replica_endpoints_.erase(
++                    probe_target->segment.te_endpoint);
++                cleared += invalid_replica_endpoints_.erase(
++                    probe_target->segment.name);
++                cleared += invalid_replica_endpoints_.erase(segment_id_str);
++                if (cleared > 0) {
++                    LOG(INFO) << "cleared invalid replica endpoints on "
++                                 "nof_heartbeat_success: segment_id="
++                              << probe_target->segment_id
++                              << ", segment_name=" << probe_target->segment.name
++                              << ", endpoint="
++                              << probe_target->segment.te_endpoint
++                              << ", cleared=" << cleared
++                              << ", invalid_endpoints_total="
++                              << invalid_replica_endpoints_.size();
++                }
++            }
+             VLOG(1) << "segment_id=" << probe_target->segment_id
+                     << ", segment_name=" << probe_target->segment.name
+                     << ", endpoint=" << probe_target->segment.te_endpoint
+diff --git a/mooncake-store/src/vsegment/vsegment_service.cpp b/mooncake-store/src/vsegment/vsegment_service.cpp
+index 19fc4fc..be9ccd3 100644
+--- a/mooncake-store/src/vsegment/vsegment_service.cpp
++++ b/mooncake-store/src/vsegment/vsegment_service.cpp
+@@ -386,6 +386,11 @@ VSegmentService::StartPutReplicasOwned(
+                 if (rollback != ErrorCode::OK)
+                     return tl::make_unexpected(rollback);
+             }
++            LOG(WARNING) << "vsegment put start failed: partition="
++                         << partition_id << ", profile=" << profile_name
++                         << ", length=" << length
++                         << ", error=" << static_cast<int>(result.error)
++                         << ", detail=" << result.detail;
+             return tl::make_unexpected(result.error);
+         }
+         selected.push_back(result.replica.vsegment_id);
+-- 
+2.54.0.windows.1
+
