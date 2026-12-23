@@ -19892,3 +19892,14 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 > - 注：该跨流恢复/lifecycle 修复本质也是 1113 基线 CVM HA 逻辑缺口；是否与 PR1 拆分/独立 PR 待用户决定，当前先落 PR2 分支持续验证。
 >
 > **NOF-267 已派单（2026-12-22）**：`taskbooks/NOF-267.md`（handover 推送见下）在 NOF-266 树打 `patches/nof266_ha_rejournal_fix.patch` 重编 master，复验 A 接管 re-journal + 接管后同身份重启全量恢复、B cold-start 回归、C fresh 自恢复且 lifecycle E 行消失、D pre-ready 淘汰 gate 与 `[NOF-EVICT-TRIGGER]` 证据；最小指针 `[DEV->QA][TASK NOF-267][seq=23][id=NOF267-20261222A]`。
+>
+> **NOF-267 回执摘要（2026-12-23，3 段，总判定通过）**：
+> - **0 构建通过**：`nof266_ha_rejournal_fix.patch` apply rc=0、`.rej=0`；`ninja mooncake_master` rc=0（md5 `1a96ecce…`）。
+> - **A（HA2 接管 + 同身份重启）通过**：12000×4MiB（11987 ok/13 fail、淘汰 49 轮/3230 键）；kill -9 leader 50091 → standby 50092 promote；日志 `CVM promotion re-journal committed: objects=8757, segments=0, entries=8757, batches=137`；promote 窗口 `evict_nof_media=0`；切换前后 key 集 8757、sha 一致、lost=0/phantom=0，verify `mismatch=0`/`SEGMENT_NOT_FOUND=0`（3243 `OBJECT_NOT_FOUND` = 3230 淘汰 + 13 失败写）；新写 256 后 kill -9 50092 同身份重启，自恢复 `Restored from standby: 9013 objects`（8757 继承+256 新写）、sha 一致、lost=0/phantom=0、verify 0 mismatch；`ActivateServing: refusing transition=0`；etcd 两条流证明继承对象已写入新 leader 自身流。
+> - **B cold-start 通过**：空 etcd 冷启动 serve 1.284s、`Restored from standby: 0 objects`、写 4×4MiB/verify 0、无循环、无 lifecycle E 行。
+> - **C fresh 自恢复通过**：2000×4MiB，kill -9 同身份重启自恢复 2000/2000、sha 一致、verify 0 mismatch、无 Constructed E 行。
+> - **D 观察项**：pre-ready NoF 淘汰 gate 生效（ready 前 0 轮；ready 后 ratio 0.93125 触发 49 轮/3230 键/13.5GB，`[NOF-EVICT-TRIGGER]` 字段完整、回落 ~0.85）；lifecycle E 行全部消失；etcd keepalive timeout 每次启动 1 条瞬态（etcd 0 error）；瞬态 `InterMasterRpc`/`spdk_nvme_qpair` 重连一次/-1401 与 -105 少量写失败均未影响数据。
+> - **收尾合规通过**：隔离集群全停；NOF-241 与 node3 4420/4422 未触碰（复测前节点重启后既存无进程/无监听）；node4 临时 IP 已删；hugepages/vfio 状态记录。
+> - **结论**：`1d503da2` 的 re-journal / pre-ready 淘汰门控 / MarkReadyForServing 全部验证通过，NOF-266 主线阻塞关闭；PR2 #14 已合并为 target `ed89beb7`（含该修复），PR1 #15 已关闭（内容随 PR2 合入）。
+>
+> **NOF-268 已派单（2026-12-23，新任务）**：GDR/GDS 4090D 单并发 IO 时延扫描 — `taskbooks/NOF-268.md`；a（GDR+memory 源）与 c（GDS+NoF 源，经典 NoF 单段 4457）各测 9 档 value_size（4KB/8KB/32KB/64KB/128KB/256KB/1MB/4MB/8MB），1/1、随机读（`--shuffle_seed` 单次打乱；每轮 60s 不回绕：按 pilot qps 定 N=qps×60×1.15，回绕必扩数重测）、3×60s、全指标 avg/P50/P90/P99/P99.9/P99.99；四节点独占（node2 非 HA 单 master、node3 memory provider+NoF target、node1 4090D 客户端、HBM 锁 10251/P2、GPU 直写门禁）；最小指针 `[DEV->QA][TASK NOF-268][seq=24][id=NOF268-20261223A]`。
