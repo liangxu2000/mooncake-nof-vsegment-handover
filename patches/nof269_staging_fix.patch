@@ -1,8 +1,44 @@
+diff --git a/mooncake-store/include/real_client.h b/mooncake-store/include/real_client.h
+index 9ef0eff9..a073b2fa 100644
+--- a/mooncake-store/include/real_client.h
++++ b/mooncake-store/include/real_client.h
+@@ -1360,6 +1360,9 @@ class RealClient : public PyClient {
+     // Latched when teardown's NoF buffer cleanup failed: repeat teardown
+     // calls retry the cleanup and keep reporting the failure until it heals.
+     std::atomic<bool> nof_buffer_cleanup_failed_{false};
++    // Client host staging buffer pool pinned with cudaHostRegister when
++    // MC_UB_STAGING_POOL_PIN=1.
++    bool client_buffer_pool_pinned_{false};
+ 
+     // Counts every LOCAL_DISK read served via peer offload-RPC.
+     std::atomic<int64_t> offload_rpc_read_count_{0};
 diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
-index c6d98e16..79cc324d 100644
+index c6d98e16..420b7d09 100644
 --- a/mooncake-store/src/real_client.cpp
 +++ b/mooncake-store/src/real_client.cpp
-@@ -802,6 +802,13 @@ inline bool NofGpuStagingFallbackEnabled() {
+@@ -36,6 +36,9 @@
+ 
+ #include "mooncake_logging.h"
+ #include "request_timing.h"
++#if defined(USE_CUDA)
++#include <cuda_runtime_api.h>
++#endif
+ 
+ #include "real_client.h"
+ #include "breakdown_format.h"
+@@ -793,6 +796,11 @@ inline tl::expected<void, ErrorCode> gather_maybe_device_to_host(
+     return {};
+ }
+ 
++inline bool StagingPoolPinRequested() {
++    const char *value = std::getenv("MC_UB_STAGING_POOL_PIN");
++    return value != nullptr && std::string(value) == "1";
++}
++
+ #if defined(USE_NOF) && defined(USE_NOF_URMA)
+ inline bool NofEndpointIsUrma(const std::string &te_endpoint) {
+     return te_endpoint.find("trtype:URMA") != std::string::npos;
+@@ -802,6 +810,13 @@ inline bool NofGpuStagingFallbackEnabled() {
      const char *value = std::getenv("MC_NOF_GPU_STAGING_FALLBACK");
      return value != nullptr && std::string(value) == "1";
  }
@@ -16,7 +52,53 @@ index c6d98e16..79cc324d 100644
  #endif
  
  // SelectBestReplica and the replica-scoring helpers live in
-@@ -6019,6 +6026,77 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
+@@ -1710,6 +1725,26 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
+     } else {
+         LOG(INFO) << "Local buffer size is 0, skip registering local memory";
+     }
++#if defined(USE_CUDA)
++    if (StagingPoolPinRequested() && client_buffer_allocator_ &&
++        client_buffer_allocator_->size() > 0 &&
++        client_buffer_allocator_->getBase()) {
++        cudaError_t err = cudaHostRegister(
++            client_buffer_allocator_->getBase(),
++            client_buffer_allocator_->size(), cudaHostRegisterPortable);
++        if (err == cudaSuccess) {
++            client_buffer_pool_pinned_ = true;
++            LOG(INFO) << "[staging-pin] cudaHostRegister client buffer pool OK "
++                         "size="
++                      << client_buffer_allocator_->size();
++        } else {
++            LOG(WARNING) << "[staging-pin] cudaHostRegister client buffer pool "
++                            "failed: "
++                         << cudaGetErrorString(err)
++                         << ", continuing with pageable memory";
++        }
++    }
++#endif
+ 
+     // If global_segment_size is 0, skip mount segment. Transports with a
+     // registration limit split it into balanced chunks; other transports use
+@@ -2644,6 +2679,18 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
+     egm_segment_ptrs_.clear();
+     ReleaseAllMountedSegmentRecords();
+     ReleaseAllAllocatedSegmentRecords();
++#if defined(USE_CUDA)
++    if (client_buffer_pool_pinned_ && client_buffer_allocator_) {
++        cudaError_t err =
++            cudaHostUnregister(client_buffer_allocator_->getBase());
++        if (err != cudaSuccess) {
++            LOG(WARNING) << "[staging-pin] cudaHostUnregister client buffer "
++                            "pool failed: "
++                         << cudaGetErrorString(err);
++        }
++        client_buffer_pool_pinned_ = false;
++    }
++#endif
+     client_buffer_allocator_.reset();
+     port_binder_.reset();
+     const bool setup_segments_safe_to_free = ReleasePinnedRegionsForFree(
+@@ -6019,6 +6066,77 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
          void *dst = static_cast<char *>(buffer) + dst_offset;
          if (runtime_accelerator.FindDeviceForPointer(dst)) {
  #if defined(USE_NOF) && defined(USE_NOF_URMA)
