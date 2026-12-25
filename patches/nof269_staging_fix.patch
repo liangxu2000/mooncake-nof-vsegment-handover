@@ -1,0 +1,167 @@
+diff --git a/mooncake-store/src/real_client.cpp b/mooncake-store/src/real_client.cpp
+index c6d98e16..79cc324d 100644
+--- a/mooncake-store/src/real_client.cpp
++++ b/mooncake-store/src/real_client.cpp
+@@ -802,6 +802,13 @@ inline bool NofGpuStagingFallbackEnabled() {
+     const char *value = std::getenv("MC_NOF_GPU_STAGING_FALLBACK");
+     return value != nullptr && std::string(value) == "1";
+ }
++
++// When gpu_mode=staging is requested (bench sets MC_UB_GPU_MODE=staging),
++// NoF reads must go through host staging + H2D copy instead of NoF GPU Direct.
++inline bool NofStagingRequested() {
++    const char *value = std::getenv("MC_UB_GPU_MODE");
++    return value != nullptr && std::string(value) == "staging";
++}
+ #endif
+ 
+ // SelectBestReplica and the replica-scoring helpers live in
+@@ -6019,6 +6026,77 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
+         void *dst = static_cast<char *>(buffer) + dst_offset;
+         if (runtime_accelerator.FindDeviceForPointer(dst)) {
+ #if defined(USE_NOF) && defined(USE_NOF_URMA)
++            const bool nof_host_staging =
++                NofStagingRequested() && replica.is_nof_replica();
++            if (nof_host_staging) {
++                static std::atomic<bool> nof_staging_logged{false};
++                if (!nof_staging_logged.exchange(true)) {
++                    LOG(INFO) << "[nof-staging] MC_UB_GPU_MODE=staging: NoF "
++                                 "read bypasses GPU-direct, using host staging";
++                }
++                if (!client_buffer_allocator_) {
++                    LOG(ERROR) << "Client buffer allocator is not provided";
++                    return tl::unexpected(ErrorCode::INVALID_PARAMS);
++                }
++                if (nof_runtime_.initiator) {
++                    const auto &nof_ep =
++                        replica.get_nof_descriptor()
++                            .buffer_descriptor.transport_endpoint_;
++                    static std::mutex pool_mutex;
++                    static std::unordered_map<std::string,
++                                              std::shared_ptr<void>>
++                        pool_tokens;
++                    std::lock_guard<std::mutex> lock(pool_mutex);
++                    if (pool_tokens.find(nof_ep) == pool_tokens.end()) {
++                        auto token =
++                            nof_runtime_.initiator->RegisterMemoryForEndpoint(
++                                nof_ep, client_buffer_allocator_->getBase(),
++                                client_buffer_allocator_->size());
++                        if (token) {
++                            pool_tokens.emplace(nof_ep, token);
++                            LOG(INFO) << "[nof-staging] host staging pool "
++                                         "registered endpoint="
++                                      << nof_ep
++                                      << " size="
++                                      << client_buffer_allocator_->size();
++                        } else {
++                            LOG(WARNING) << "[nof-staging] host staging pool "
++                                            "registration failed endpoint="
++                                         << nof_ep
++                                         << " size="
++                                         << client_buffer_allocator_->size();
++                        }
++                    }
++                }
++                auto alloc_result =
++                    client_buffer_allocator_->allocate(total_size);
++                if (!alloc_result) {
++                    LOG(ERROR) << "Failed to allocate temp buffer for NoF "
++                                  "staging read, key: "
++                               << key << ", size: " << total_size;
++                    return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
++                }
++                BufferHandle tmp_handle(std::move(*alloc_result));
++                std::vector<mooncake::Slice> tmp_slices;
++                allocateSlices(tmp_slices, replica, tmp_handle.ptr());
++                auto filtered_qr =
++                    FilterQueryResult(query_result, replica, verify_checksum);
++                auto get_result =
++                    client_->Get(key, filtered_qr, tmp_slices);
++                if (!get_result) {
++                    LOG(ERROR) << "Get failed for NoF staging key: " << key
++                               << " with error: "
++                               << toString(get_result.error());
++                    return tl::unexpected(get_result.error());
++                }
++                if (auto r = scatter_host_to_maybe_device(
++                        dst, tmp_handle.ptr(), total_size,
++                        "NoF staging read, key: " + key);
++                    !r) {
++                    return tl::unexpected(r.error());
++                }
++                return static_cast<int64_t>(total_size);
++            }
+             if (replica.is_nof_replica() && nof_runtime_.initiator &&
+                 NofEndpointIsUrma(replica.get_nof_descriptor()
+                                       .buffer_descriptor.transport_endpoint_)) {
+diff --git a/mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h b/mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h
+index 05199587..6248ce80 100644
+--- a/mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h
++++ b/mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h
+@@ -203,6 +203,7 @@ class UbTransport : public Transport {
+     void* staging_pool_base_ = nullptr;
+     size_t staging_pool_size_ = 0;
+     size_t staging_pool_offset_ = 0;
++    bool staging_pool_pinned_ = false;
+     std::deque<std::pair<void*, size_t>> staging_free_list_;
+     std::mutex staging_state_mutex_;
+     std::unordered_map<TransferTask*, std::shared_ptr<StagingState>>
+diff --git a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
+index a33765c7..56c1d66e 100644
+--- a/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
++++ b/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_transport.cpp
+@@ -67,6 +67,11 @@ size_t getUbStagingPoolSize() {
+     }();
+     return pool_size;
+ }
++
++bool stagingPoolPinRequested() {
++    const char* env = std::getenv("MC_UB_STAGING_POOL_PIN");
++    return env != nullptr && std::string(env) == "1";
++}
+ }  // namespace
+ 
+ UbTransport::UbTransport(UB_ENDPOINT_TYPE endpoint_type)
+@@ -78,6 +83,17 @@ UbTransport::~UbTransport() {
+ #endif
+     if (staging_pool_base_) {
+         unregisterLocalMemory(staging_pool_base_, true);
++#if defined(USE_CUDA)
++        if (staging_pool_pinned_) {
++            cudaError_t err = cudaHostUnregister(staging_pool_base_);
++            if (err != cudaSuccess) {
++                LOG(WARNING) << "UbTransport: cudaHostUnregister staging pool "
++                                "failed: "
++                             << cudaGetErrorString(err);
++            }
++            staging_pool_pinned_ = false;
++        }
++#endif
+         ub_free_memory(staging_pool_base_);
+         staging_pool_base_ = nullptr;
+         staging_pool_size_ = 0;
+@@ -260,6 +276,24 @@ Status UbTransport::acquireStaging(size_t size, StagingLease& lease) {
+         }
+         LOG(INFO) << "UbTransport: registered CPU staging pool base="
+                   << staging_pool_base_ << " size=" << staging_pool_size_;
++#if defined(USE_CUDA)
++        if (stagingPoolPinRequested()) {
++            cudaError_t err = cudaHostRegister(
++                staging_pool_base_, staging_pool_size_,
++                cudaHostRegisterPortable);
++            if (err == cudaSuccess) {
++                staging_pool_pinned_ = true;
++                LOG(INFO) << "UbTransport: cudaHostRegister staging pool OK "
++                             "size="
++                          << staging_pool_size_;
++            } else {
++                LOG(WARNING) << "UbTransport: cudaHostRegister staging pool "
++                                "failed: "
++                             << cudaGetErrorString(err)
++                             << ", continuing with pageable memory";
++            }
++        }
++#endif
+     }
+ 
+     for (auto it = staging_free_list_.begin(); it != staging_free_list_.end();
