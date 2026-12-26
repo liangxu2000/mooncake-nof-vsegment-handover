@@ -19946,3 +19946,15 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
 > - d 9 档 avg µs（S/R）：4KB 193.03/209.52；8KB 172.45/227.14；32KB 171.52/243.68；64KB 174.03/271.38；128KB 187.83/338.13；256KB 196.58/366.87；1MB 248.69/422.30；4MB 442.73/669.27；8MB 775.52/964.01。d 相对 c：≤256KB 为 −7.8%~+2.2%（≈c），≥1MB 为 +8.0%/+4.2%（1MB）、+25.5%/+27.5%（4MB）、+37.8%/+37.3%（8MB）——小包 staging copy 开销（数 µs~20µs）被 ~200µs NoF 基础时延掩盖，大包按 size 放大，符合物理预期，可接受，无需复测。
 > - b 9 档 avg µs（S/R）：4KB 127.50/128.69；8KB 132.07/139.17；32KB 138.24/134.40；64KB 138.28/137.09；128KB 139.69/139.92；256KB 146.54/148.03；1MB 196.03/195.90；4MB 383.90/382.99；8MB 633.05/637.28。b 相对 a 全部更高（+11.3%~+44.9%），copy 开销随 size 增大（4KB ~+19µs、4MB ~+106µs、8MB ~+197µs），随机≈顺序，符合内存 staging 预期。
 > - 口径偏差（如实记录，用户 15:03 指示）：12 个 scene-size 档（d 8MB、d 4KB/8KB/32KB、b 除 4MB 外 8 档）数据量改为 `N=ceil(max_qps×60×1.15/2)`、允许 60s 内回绕 1 次（Q/N 1.37~1.98）；其余 6 档（d 4MB/64KB/128KB/256KB/1MB、b 4MB）按原不回绕规则；half 档数据集仍 0.6GB~437GB，无小缓存失真；最终报告需注明此口径。b 4MB 用 R3 值、d 4MB 用 R4 值；d 64KB/256KB 有扩写(w=1)；作废重跑均留证（d 4MB R3→R4、d 64KB 脚本 bug、d 8MB 门禁 size=4G、d 3 小包 addon 补测）；当前 bench md5 92abd562（后半程，含 addon）；master/etcd/target 仍运行、b provider 已停、keys 2,938,252、evicted=0、无 bench/grid 残留。NOF-269 判定通过，收口。
+
+### PR3：中转方案代码（host staging path）已提 PR（2026-12-26）
+
+- PR：https://github.com/yyyuanhao426-hash/Mooncake/pull/16 （标题 `[Store] Add host staging path for NoF reads in UB staging mode`，base `yyyuanhao426-hash/Mooncake:supercache-snapshot-nof` @ `ed89beb7`，head `liangxu2000/Mooncake:feat/nof-host-staging`，commit `de9edcda41c4238ff527c0416af29e24b5189341`，已带 DCO Signed-off-by）。
+- 范围（5 文件，+260/−17）：`mooncake-store/include/real_client.h`、`mooncake-store/src/real_client.cpp`、`mooncake-transfer-engine/include/transport/kunpeng_transport/ub_transport.h`、`.../ub_transport.cpp`、`mooncake-store/benchmarks/stress_cluster_bench.cpp`。
+- 内容：在 NOF-269 补丁 v2（UB staging pool + client staging pool `cudaHostRegister` pin/unregister、`MC_UB_GPU_MODE=staging` 时 NoF 读走 host temp + H2D）基础上补齐产品化缺口：
+  1. 将 host staging pool 的 NoF endpoint 注册收敛为 `RealClient::EnsureNofHostStagingPoolRegistered()`（per-endpoint、幂等、失败不重复刷日志）与 `ReleaseNofHostStagingPoolRegistrations()`（teardown 在 NoF I/O 排空后、allocator 释放前释放 token），去掉 v2 的函数内 static map；
+  2. `batch_get_into_internal` 补 NoF staging：目标为 device 指针时走 host temp + scatter（复用 disk temp 通道，label `NoF staging`）；
+  3. `batch_get_into_multi_buffers_internal` 同口径补齐（任一目标为 device 指针即走 host temp + scatter）；
+  4. 保留小尺寸 bench 校验放宽（仅 `gpu_mode=staging` 跳过 NoF 64KiB layout precheck）。
+- 命名：分支/commit/PR 全部不含任务编号，PR 描述自包含（未引用任务书；任务书/回执都在 handover 仓 `liangxu2000/mooncake-nof-vsegment-handover`，yy Mooncake 仓里没有）。
+- 说明：NOF-269 实跑验证的是同等逻辑的 v2 单 `get_into` 路径；本次新增的 batch/multi-buffer 路径与 teardown 清理为代码补齐，尚未在新分支上重编重跑。本地工作副本 `_tmp_yy_1214` 当前就在 `feat/nof-host-staging` 分支（de9edcda）；handover `patches/*.patch` 仍为 v2/小包补丁原样（未更新为 PR 分支版）。
