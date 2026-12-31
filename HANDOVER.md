@@ -19958,3 +19958,13 @@ curl -s localhost:9008/metrics | grep -Ei 'nof_(allocated|total|used|capacity)|v
   4. 保留小尺寸 bench 校验放宽（仅 `gpu_mode=staging` 跳过 NoF 64KiB layout precheck）。
 - 命名：分支/commit/PR 全部不含任务编号，PR 描述自包含（未引用任务书；任务书/回执都在 handover 仓 `liangxu2000/mooncake-nof-vsegment-handover`，yy Mooncake 仓里没有）。
 - 说明：NOF-269 实跑验证的是同等逻辑的 v2 单 `get_into` 路径；本次新增的 batch/multi-buffer 路径与 teardown 清理为代码补齐，尚未在新分支上重编重跑。本地工作副本 `_tmp_yy_1214` 当前就在 `feat/nof-host-staging` 分支（de9edcda）；handover `patches/*.patch` 仍为 v2/小包补丁原样（未更新为 PR 分支版）。
+
+### PR #17：supercache-snapshot-nof → sy-supercache-snapshot-1113（2026-12-31）
+
+- PR：https://github.com/yyyuanhao426-hash/Mooncake/pull/17 （`[Store] 将 supercache-snapshot-nof 的 NoF vsegment 与 staging 改动合入 1113 基线`，base `sy-supercache-snapshot-1113 @ ea36fabd`，head `liangxu2000/Mooncake:feat/nof-vsegment-1113 @ 4b179a71`，35 文件 +2223/−289，DCO pass，MERGEABLE）。
+- 前情：PR #16（staging）已于 2026-12-31 合入 `supercache-snapshot-nof`（merge `8233a658`）。
+- 做法：以 `sy-supercache-snapshot-1113 @ ea36fabd` 为基线合并 `supercache-snapshot-nof @ 8233a658`；与 1113 新增的 PR #7（vsegment metrics 后台刷新）和 multi-buffer VSegment 直读（7cab4819）有 2 处冲突，已手工解冲突：
+  1. `vsegment_metrics.h`：保留双方 getter（NoF/memory logical + `vsegments`/`last_refresh_timestamp_seconds`），`vsegment_metrics.cpp` 自动合并保留两套指标；
+  2. `real_client.cpp` `batch_get_into_multi_buffers_internal`：保留 1113 的 `direct_read_slices()`（VSegment/memory/NoF/DFS 直读），并保留 staging 例外（`MC_UB_GPU_MODE=staging` 且 NoF 目标为 device 时走 host temp + scatter）。
+- DCO：原分支 12 个 PR #14 旧 commit 缺 Signed-off-by 导致 DCO fail；改为在 `ea36fabd` 上单 commit `4b179a71`（含 `-s`，内容与合并结果树完全一致），force-with-lease 更新 fork 分支后 DCO pass。
+- 说明：合并解冲突后尚未在 1113 基线上重新编译/回归（需后续 CI/测试验证）；本地 `_tmp_yy_1214` 现处于 `feat/nof-vsegment-1113 @ 4b179a71`。
